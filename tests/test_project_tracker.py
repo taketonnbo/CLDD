@@ -864,6 +864,423 @@ class TestProjectTracker(unittest.TestCase):
             self.assertEqual(rc_blk, 1)
             self.assertIn("存在しません", err.getvalue())
 
+    def test_post_collation_merged_pr_transitions_diverged_missing_and_matched_to_implemented(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo_post_col"
+            _create_ja_canon_repo(repo)
+
+            # Record collation at T1 = 2026-01-10T10:00:00Z
+            col_file = repo / ".agent_logs" / "col_t1.json"
+            _write_file(
+                col_file,
+                json.dumps(
+                    {
+                        "source": "collate-specs:AUTH",
+                        "recorded_at": "2026-01-10T10:00:00Z",
+                        "results": [
+                            {"id": "CN-AUTH-001", "verdict": "Diverged", "detail": "乖離あり"},
+                            {"id": "CN-AUTH-002", "verdict": "Missing", "detail": "未実装"},
+                            {"id": "CN-AUTH-INV-001", "verdict": "Matched", "detail": "一致"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+
+            # Case 1: Only a PR merged BEFORE T1 (2026-01-09) -> Diverged stays unplanned / create_fix_issues
+            issues_before = [
+                {
+                    "number": 10,
+                    "title": "Initial Auth",
+                    "body": "CN-AUTH-001 CN-AUTH-INV-001",
+                    "state": "CLOSED",
+                    "url": "",
+                    "labels": [],
+                }
+            ]
+            prs_before = [
+                {
+                    "number": 20,
+                    "title": "Initial Auth PR",
+                    "body": "Closes #10",
+                    "state": "MERGED",
+                    "isDraft": False,
+                    "headRefName": "feat/10-init",
+                    "baseRefName": "develop",
+                    "url": "",
+                    "mergedAt": "2026-01-09T10:00:00Z",
+                }
+            ]
+
+            def sync_before(
+                cmd: list[str], timeout: int = 30, cwd: Path | None = None
+            ) -> tuple[int, str, str]:
+                return (
+                    0,
+                    json.dumps(issues_before if cmd[1] == "issue" else prs_before),
+                    "",
+                )
+
+            buf1 = io.StringIO()
+            with (
+                mock.patch.object(pt, "run_command", side_effect=sync_before),
+                redirect_stdout(buf1),
+            ):
+                rc1 = pt.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--record-collation",
+                        str(col_file),
+                        "--sync-github",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+            d1 = json.loads(buf1.getvalue())
+            by_id1 = {r["id"]: r for r in d1["requirements"]}
+            self.assertEqual(by_id1["CN-AUTH-001"]["status"], "unplanned")
+            self.assertEqual(by_id1["CN-AUTH-002"]["status"], "unplanned")
+            self.assertEqual(by_id1["CN-AUTH-INV-001"]["status"], "verified")
+            self.assertEqual(d1["next"]["primary_action"]["action"], "create_fix_issues")
+
+            # Case 2: Fix PRs merged AFTER T1 (including +09:00 timezone offset & post-Matched PR)
+            issues_after = [
+                *issues_before,
+                {
+                    "number": 11,
+                    "title": "Fix Diverged",
+                    "body": "CN-AUTH-001",
+                    "state": "CLOSED",
+                    "url": "",
+                    "labels": [],
+                },
+                {
+                    "number": 12,
+                    "title": "Fix Missing",
+                    "body": "CN-AUTH-002",
+                    "state": "CLOSED",
+                    "url": "",
+                    "labels": [],
+                },
+                {
+                    "number": 13,
+                    "title": "Refactor Hash",
+                    "body": "CN-AUTH-INV-001",
+                    "state": "CLOSED",
+                    "url": "",
+                    "labels": [],
+                },
+            ]
+            prs_after = [
+                *prs_before,
+                {
+                    "number": 21,
+                    "title": "Fix Diverged PR",
+                    "body": "Closes #11",
+                    "state": "MERGED",
+                    "isDraft": False,
+                    "headRefName": "fix/11-diverged",
+                    "baseRefName": "develop",
+                    "url": "",
+                    "mergedAt": "2026-01-10T12:00:00Z",
+                },
+                {
+                    "number": 22,
+                    "title": "Fix Missing PR",
+                    "body": "Closes #12",
+                    "state": "MERGED",
+                    "isDraft": False,
+                    "headRefName": "feat/12-missing",
+                    "baseRefName": "develop",
+                    "url": "",
+                    # 2026-01-10T22:00:00+09:00 == 2026-01-10T13:00:00Z > T1
+                    "mergedAt": "2026-01-10T22:00:00+09:00",
+                },
+                {
+                    "number": 23,
+                    "title": "Refactor Hash PR",
+                    "body": "Closes #13",
+                    "state": "MERGED",
+                    "isDraft": False,
+                    "headRefName": "refactor/13-hash",
+                    "baseRefName": "develop",
+                    "url": "",
+                    "mergedAt": "2026-01-11T00:00:00Z",
+                },
+            ]
+
+            def sync_after(
+                cmd: list[str], timeout: int = 30, cwd: Path | None = None
+            ) -> tuple[int, str, str]:
+                return (
+                    0,
+                    json.dumps(issues_after if cmd[1] == "issue" else prs_after),
+                    "",
+                )
+
+            buf2 = io.StringIO()
+            with (
+                mock.patch.object(pt, "run_command", side_effect=sync_after),
+                redirect_stdout(buf2),
+            ):
+                rc2 = pt.main(["--repo-root", str(repo), "--sync-github", "--json"])
+            self.assertEqual(rc2, 0)
+            d2 = json.loads(buf2.getvalue())
+            by_id2 = {r["id"]: r for r in d2["requirements"]}
+            self.assertEqual(by_id2["CN-AUTH-001"]["status"], "implemented")
+            self.assertIn("PR #21", by_id2["CN-AUTH-001"]["status_reason"])
+            self.assertEqual(by_id2["CN-AUTH-002"]["status"], "implemented")
+            self.assertIn("PR #22", by_id2["CN-AUTH-002"]["status_reason"])
+            self.assertEqual(by_id2["CN-AUTH-INV-001"]["status"], "implemented")
+            self.assertIn("再校合待ち", by_id2["CN-AUTH-INV-001"]["status_reason"])
+
+            action_names = [a["action"] for a in d2["next"]["recommended_actions"]]
+            self.assertNotIn("create_fix_issues", action_names)
+            self.assertEqual(d2["next"]["primary_action"]["action"], "run_collation")
+
+    def test_project_completed_requires_successful_github_sync_and_suggests_sync_github(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo_gh_gate"
+            _create_ja_canon_repo(repo)
+
+            col_all = repo / ".agent_logs" / "col_all.json"
+            _write_file(
+                col_all,
+                json.dumps(
+                    {
+                        "CN-APP-001": "Matched",
+                        "CN-APP-INV-001": "Matched",
+                        "CN-AUTH-001": "Matched",
+                        "CN-AUTH-002": "Matched",
+                        "CN-AUTH-INV-001": "Matched",
+                    }
+                ),
+            )
+
+            # 1. Online mode without ever syncing GitHub -> NOT completed, primary_action = sync_github
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = pt.main(
+                    ["--repo-root", str(repo), "--record-collation", str(col_all), "--json"]
+                )
+            self.assertEqual(rc1, 0)
+            d1 = json.loads(buf1.getvalue())
+            self.assertEqual(d1["summary"]["verified"], 5)
+            self.assertFalse(d1["summary"]["github_sync_verified"])
+            self.assertFalse(d1["summary"]["project_completed"])
+            self.assertEqual(d1["next"]["primary_action"]["action"], "sync_github")
+
+            # 2. --sync-github fails (gh missing / error) -> NOT completed, primary_action = sync_github
+            def gh_fail(
+                cmd: list[str], timeout: int = 30, cwd: Path | None = None
+            ) -> tuple[int, str, str]:
+                return 127, "", "gh not found"
+
+            buf2 = io.StringIO()
+            with (
+                mock.patch.object(pt, "run_command", side_effect=gh_fail),
+                redirect_stdout(buf2),
+            ):
+                rc2 = pt.main(["--repo-root", str(repo), "--sync-github", "--json"])
+            self.assertEqual(rc2, 0)
+            d2 = json.loads(buf2.getvalue())
+            self.assertFalse(d2["summary"]["github_sync_verified"])
+            self.assertFalse(d2["summary"]["project_completed"])
+            self.assertEqual(d2["next"]["primary_action"]["action"], "sync_github")
+
+            # 3. --sync-github succeeds with 0 open required issues -> COMPLETED
+            def gh_ok_empty(
+                cmd: list[str], timeout: int = 30, cwd: Path | None = None
+            ) -> tuple[int, str, str]:
+                return 0, "[]", ""
+
+            buf3 = io.StringIO()
+            with (
+                mock.patch.object(pt, "run_command", side_effect=gh_ok_empty),
+                redirect_stdout(buf3),
+            ):
+                rc3 = pt.main(["--repo-root", str(repo), "--sync-github", "--json"])
+            self.assertEqual(rc3, 0)
+            d3 = json.loads(buf3.getvalue())
+            self.assertTrue(d3["summary"]["github_sync_verified"])
+            self.assertTrue(d3["summary"]["project_completed"])
+            self.assertEqual(d3["next"]["primary_action"]["action"], "project_complete")
+
+            # 4. Subsequent --sync-github fails -> error surfaced, NOT completed
+            buf4 = io.StringIO()
+            with (
+                mock.patch.object(pt, "run_command", side_effect=gh_fail),
+                redirect_stdout(buf4),
+            ):
+                rc4 = pt.main(["--repo-root", str(repo), "--sync-github", "--json"])
+            self.assertEqual(rc4, 0)
+            d4 = json.loads(buf4.getvalue())
+            self.assertFalse(d4["summary"]["github_sync_verified"])
+            self.assertFalse(d4["summary"]["project_completed"])
+            self.assertEqual(d4["next"]["primary_action"]["action"], "sync_github")
+
+    def test_scan_canon_skips_outside_symlink_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            outside_md = tmp_path / "outside_secret.md"
+            _write_file(outside_md, "- **[CN-LEAK-001] Outside secret**\n")
+
+            repo = tmp_path / "repo_symlink"
+            _create_ja_canon_repo(repo)
+            link_path = repo / "設計" / "原典" / "機能要件" / "99_leak.md"
+
+            created_real_symlink = False
+            try:
+                link_path.symlink_to(outside_md)
+                created_real_symlink = True
+            except OSError:
+                # Windows without Developer Mode / SeCreateSymbolicLinkPrivilege: simulate via mock
+                _write_file(link_path, "- **[CN-LEAK-001] Placeholder**\n")
+
+            if created_real_symlink:
+                reqs, warnings = pt.scan_canon_requirements(
+                    repo,
+                    canon_dir="設計/原典",
+                    canon_subdirs=["共通", "機能要件"],
+                )
+            else:
+                orig_resolve = Path.resolve
+
+                def fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                    if self_path.name == "99_leak.md":
+                        return orig_resolve(outside_md, strict=strict)
+                    return orig_resolve(self_path, strict=strict)
+
+                with mock.patch.object(Path, "resolve", fake_resolve):
+                    reqs, warnings = pt.scan_canon_requirements(
+                        repo,
+                        canon_dir="設計/原典",
+                        canon_subdirs=["共通", "機能要件"],
+                    )
+
+            req_ids = [r["id"] for r in reqs]
+            self.assertNotIn("CN-LEAK-001", req_ids)
+            self.assertEqual(len(req_ids), 5)
+            self.assertTrue(any("シンボリックリンク" in w for w in warnings))
+
+    def test_github_sync_limit_warning_fenced_closes_ignored_and_repo_slug_validation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo_gh_edges"
+            _create_ja_canon_repo(repo)
+
+            # Leading hyphen in --repo must be rejected
+            for bad_slug in ("-owner/repo", "owner/-repo", "--help/repo"):
+                with self.assertRaises(pt.ProjectTrackerError):
+                    pt.sync_github_live(
+                        repo=bad_slug,
+                        timeout=10,
+                        cwd=repo,
+                        requirement_id_pattern=pt.DEFAULT_REQUIREMENT_ID_PATTERN,
+                    )
+
+            # Test limit warning (patched limit=2) and fenced code block ignoring Closes #11
+            fake_issues = [
+                {
+                    "number": 11,
+                    "title": "Issue 11",
+                    "body": "CN-AUTH-001",
+                    "state": "OPEN",
+                    "url": "",
+                    "labels": [],
+                },
+                {
+                    "number": 12,
+                    "title": "Issue 12",
+                    "body": "CN-AUTH-002",
+                    "state": "OPEN",
+                    "url": "",
+                    "labels": [],
+                },
+            ]
+            fake_prs = [
+                {
+                    "number": 30,
+                    "title": "PR with code example",
+                    "body": (
+                        "```markdown\n"
+                        "Closes #11\n"
+                        "```\n"
+                        "Actual link: Closes #12\n"
+                    ),
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "headRefName": "feat/12-auth",
+                    "baseRefName": "develop",
+                    "url": "",
+                    "mergedAt": None,
+                },
+                {
+                    "number": 31,
+                    "title": "Second PR",
+                    "body": "No links",
+                    "state": "CLOSED",
+                    "isDraft": False,
+                    "headRefName": "chore/31",
+                    "baseRefName": "develop",
+                    "url": "",
+                    "mergedAt": None,
+                },
+            ]
+
+            def fake_run(
+                cmd: list[str], timeout: int = 30, cwd: Path | None = None
+            ) -> tuple[int, str, str]:
+                return (
+                    0,
+                    json.dumps(fake_issues if cmd[1] == "issue" else fake_prs),
+                    "",
+                )
+
+            with (
+                mock.patch.object(pt, "_GH_LIST_LIMIT", 2),
+                mock.patch.object(pt, "run_command", side_effect=fake_run),
+            ):
+                gh_state, warnings = pt.sync_github_live(
+                    repo="taketonnbo/CLDD",
+                    timeout=10,
+                    cwd=repo,
+                    requirement_id_pattern=pt.DEFAULT_REQUIREMENT_ID_PATTERN,
+                )
+
+            self.assertTrue(any("Issue 一覧が取得上限" in w for w in warnings))
+            self.assertTrue(any("PR 一覧が取得上限" in w for w in warnings))
+            pr30 = gh_state["prs"]["30"]
+            self.assertEqual(pr30["linked_issues"], [12])
+            self.assertEqual(pr30["requirement_ids"], ["CN-AUTH-002"])
+
+    def test_load_state_file_validates_nested_github_field_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo_nested_err"
+            _create_ja_canon_repo(repo)
+            state_path = repo / ".agent_logs" / "project_loop_state.json"
+
+            invalid_payloads = [
+                {"github": {"open_required_issues": "not-a-list"}},
+                {"github": {"open_required_issues": [1, True]}},
+                {"github": {"issues": ["not-a-dict"]}},
+                {"github": {"prs": "not-a-dict"}},
+                {"github": {"error": 123}},
+            ]
+            for idx, payload in enumerate(invalid_payloads):
+                _write_file(state_path, json.dumps(payload))
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = pt.main(["--repo-root", str(repo), "--status"])
+                self.assertEqual(rc, 1, f"Expected exit 1 for payload #{idx}: {payload}")
+                self.assertIn("[ERROR]", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
