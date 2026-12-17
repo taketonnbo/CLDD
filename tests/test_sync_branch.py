@@ -153,6 +153,44 @@ class TestSyncBranch(unittest.TestCase):
             self.assertEqual(ab_data["status"], "ABORTED")
             self.assertEqual((work / "shared.txt").read_text(encoding="utf-8"), "local version\n")
 
+    def test_abort_succeeds_even_when_cldd_yml_itself_has_merge_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            seed, work = self._setup_remote_and_clone(Path(tmp))
+
+            # Conflicting edit on cldd.yml on remote main
+            (seed / "cldd.yml").write_text(
+                "schema_version: 1\nproject:\n  name: remote-app\n  default_branch: main\n",
+                encoding="utf-8",
+            )
+            _git(seed, "add", "cldd.yml")
+            _git(seed, "commit", "-m", "chore: #1 update cldd.yml on remote")
+            _git(seed, "push", "origin", "main")
+
+            # Conflicting edit on cldd.yml on local branch
+            local_yml = "schema_version: 1\nproject:\n  name: local-app\n  default_branch: main\n"
+            (work / "cldd.yml").write_text(local_yml, encoding="utf-8")
+            _git(work, "add", "cldd.yml")
+            _git(work, "commit", "-m", "chore: #3 update cldd.yml on local")
+
+            # Trigger conflict in cldd.yml (exit 2)
+            buf_cf = io.StringIO()
+            with redirect_stdout(buf_cf):
+                rc_cf = sb.main(["--work-dir", str(work), "--json"])
+            self.assertEqual(rc_cf, 2)
+            cf_data = json.loads(buf_cf.getvalue())
+            self.assertEqual(cf_data["status"], "CONFLICT")
+            self.assertIn("cldd.yml", cf_data["conflict_files"])
+            self.assertIn("<<<<<<<", (work / "cldd.yml").read_text(encoding="utf-8"))
+
+            # --abort without --base MUST still succeed even though cldd.yml is conflicted YAML
+            buf_ab = io.StringIO()
+            with redirect_stdout(buf_ab):
+                rc_ab = sb.main(["--work-dir", str(work), "--abort", "--json"])
+            self.assertEqual(rc_ab, 0)
+            ab_data = json.loads(buf_ab.getvalue())
+            self.assertEqual(ab_data["status"], "ABORTED")
+            self.assertEqual((work / "cldd.yml").read_text(encoding="utf-8"), local_yml)
+
 
 if __name__ == "__main__":
     unittest.main()

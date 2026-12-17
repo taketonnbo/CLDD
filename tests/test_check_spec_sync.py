@@ -208,6 +208,46 @@ spec:
             self.assertTrue(data["valid"])
             self.assertEqual(len(data["primary_missing"]), 1)
 
+    def test_match_pattern_respects_slash_boundaries_and_multiple_double_stars(self) -> None:
+        self.assertTrue(ss.match_pattern("src/a.py", "src/*.py"))
+        self.assertFalse(ss.match_pattern("src/sub/deep/a.py", "src/*.py"))
+
+        self.assertTrue(ss.match_pattern("src/test_a.py", "src/**/test_*.py"))
+        self.assertTrue(ss.match_pattern("src/sub/test_a.py", "src/**/test_*.py"))
+        self.assertFalse(ss.match_pattern("src/test_helpers/utils.py", "src/**/test_*.py"))
+
+        self.assertTrue(ss.match_pattern("src/tests/a.py", "src/**/tests/**/*.py"))
+        self.assertTrue(ss.match_pattern("src/pkg/tests/unit/a.py", "src/**/tests/**/*.py"))
+        self.assertFalse(ss.match_pattern("src/pkg/tests/unit/a.txt", "src/**/tests/**/*.py"))
+
+    def test_combined_strict_and_validate_exposes_outside_spec_links_at_top_level(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo_outside"
+            root.mkdir()
+            self._setup_repo(root, lang="en")
+            (root / "README.md").write_text("# Root\n", encoding="utf-8")
+            (root / "docs" / "specs" / "toc.yml").write_text(
+                "- name: Index\n  href: index.md\n", encoding="utf-8"
+            )
+            (root / "docs" / "specs" / "basic_design" / "auth.md").write_text(
+                "# Auth\n- [Readme](../../../README.md)\n", encoding="utf-8"
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ss.main([
+                    "--repo-root", str(root),
+                    "--base", "main",
+                    "--strict",
+                    "--validate",
+                    "--json",
+                ])
+            self.assertEqual(rc, 1)
+            data = json.loads(buf.getvalue())
+            self.assertFalse(data["passed"])
+            self.assertEqual(data["outside_spec_link_count"], 1)
+            self.assertEqual(len(data["outside_spec_links"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

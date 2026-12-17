@@ -186,6 +186,63 @@ loop:
             self.assertEqual(rc2, 0)
             self.assertEqual(json.loads(buf2.getvalue())["status"], "CREATED")
 
+    def test_rejects_unsafe_worktree_dir_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._create_repo_with_origin(Path(tmp), max_parallel=2)
+            for unsafe_dir in (".", "..", "../outside_dir", ".git", ".git/worktrees"):
+                (repo / "cldd.yml").write_text(
+                    f"""schema_version: 1
+project:
+  name: "wt-test"
+  default_branch: "main"
+git:
+  worktree_dir: "{unsafe_dir}"
+""",
+                    encoding="utf-8",
+                )
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = wm.main(["prune", "--repo-root", str(repo), "--json"])
+                self.assertEqual(rc, 1, f"Expected error for unsafe worktree_dir={unsafe_dir!r}")
+                data = json.loads(buf.getvalue())
+                self.assertEqual(data["status"], "ERROR")
+
+    def test_prune_skips_symlinks_and_safe_child_guard_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._create_repo_with_origin(tmp_path, max_parallel=2)
+            external_dir = tmp_path / "external_keep"
+            external_dir.mkdir()
+            (external_dir / "precious.txt").write_text("do not delete\n", encoding="utf-8")
+
+            wt_root = repo / ".agent_worktrees"
+            wt_root.mkdir(parents=True, exist_ok=True)
+            link_path = wt_root / "symlink_orphan"
+            symlink_created = False
+            try:
+                link_path.symlink_to(external_dir, target_is_directory=True)
+                symlink_created = True
+            except OSError:
+                # On unprivileged Windows environments where symlink creation is restricted,
+                # verify _is_safe_worktree_child via mock below.
+                pass
+
+            if symlink_created:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = wm.main(["prune", "--repo-root", str(repo), "--json"])
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                self.assertEqual(data["removed_orphans"], [])
+                self.assertTrue((external_dir / "precious.txt").is_file())
+                self.assertFalse(wm._is_safe_worktree_child(link_path, wt_root.resolve()))
+            else:
+                from unittest import mock
+
+                fake_link = mock.MagicMock(spec=Path)
+                fake_link.is_symlink.return_value = True
+                self.assertFalse(wm._is_safe_worktree_child(fake_link, wt_root.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()
