@@ -16,9 +16,10 @@ Requires only the Python 3.11+ standard library.
 from __future__ import annotations
 
 import argparse
-import fnmatch
+from functools import lru_cache
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -65,30 +66,70 @@ def normalize_path(path_str: str) -> str:
     return normalized
 
 
+@lru_cache(maxsize=512)
+def _compile_glob_pattern(norm_pattern: str) -> re.Pattern[str]:
+    """Compile a normalized POSIX glob pattern into a strict path-aware regex.
+
+    Semantics:
+      - `**/` matches zero or more directory segments (`(?:.+/)?`)
+      - `**` (at end or standalone) matches across `/` (`.*`)
+      - `*` matches within a single path segment (`[^/]*`)
+      - `?` matches a single non-`/` character (`[^/]`)
+      - `[...]` matches a character class excluding `/`
+    """
+    out: List[str] = [r"\A"]
+    i = 0
+    n = len(norm_pattern)
+    while i < n:
+        if norm_pattern.startswith("**/", i):
+            out.append("(?:.+/)?")
+            i += 3
+        elif norm_pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif norm_pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif norm_pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif norm_pattern[i] == "[":
+            j = i + 1
+            if j < n and norm_pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and norm_pattern[j] == "]":
+                j += 1
+            while j < n and norm_pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                body = norm_pattern[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                # Ensure character class never matches '/'
+                if body.startswith("^"):
+                    if "/" not in body[1:]:
+                        body = "^/" + body[1:]
+                else:
+                    body = body.replace("/", "")
+                out.append(f"[{body}]" if body else "(?!)")
+                i = j + 1
+        else:
+            out.append(re.escape(norm_pattern[i]))
+            i += 1
+    out.append(r"\Z")
+    return re.compile("".join(out))
+
+
 def match_glob(file_path: str, pattern: str) -> bool:
-    """Match a POSIX path against a glob pattern supporting `**`."""
+    """Match a POSIX path against a glob pattern (`*` does not cross `/`, multiple `**` supported)."""
     norm_path = normalize_path(file_path)
     norm_pattern = normalize_path(pattern)
     if not norm_pattern:
         return False
-
-    if "**" in norm_pattern:
-        prefix, _, suffix = norm_pattern.partition("**")
-        if prefix and not norm_path.startswith(prefix):
-            return False
-        remainder = norm_path[len(prefix):]
-        suffix = suffix.lstrip("/")
-        if not suffix:
-            return True
-        if fnmatch.fnmatch(remainder, suffix):
-            return True
-        parts = remainder.split("/")
-        for i in range(len(parts)):
-            if fnmatch.fnmatch("/".join(parts[i:]), suffix):
-                return True
-        return False
-
-    return fnmatch.fnmatch(norm_path, norm_pattern)
+    return _compile_glob_pattern(norm_pattern).match(norm_path) is not None
 
 
 def matches_any_glob(changed_files: Sequence[str], patterns: Sequence[str]) -> bool:
@@ -267,10 +308,9 @@ class CrossPlatformFileLock:
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
     """Forcefully terminate a subprocess and all its descendants on Windows and POSIX."""
-    if proc.poll() is not None:
-        return
-
     if os.name == "nt":
+        if proc.poll() is not None:
+            return
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
@@ -286,20 +326,53 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
         except OSError:
             pass
     else:
+        # start_new_session=True sets pgid == proc.pid; keep targeting pgid even
+        # if the leader exits early while grandchildren remain alive.
         try:
             pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = proc.pid
+        except OSError:
+            pgid = proc.pid
+
+        try:
             os.killpg(pgid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError:
             try:
-                proc.kill()
+                proc.terminate()
             except OSError:
                 pass
+
+        deadline = time.monotonic() + 2.0
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+        # Poll process group liveness until either all members exit or grace deadline expires
+        group_alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                group_alive = False
+                break
+            except OSError:
+                break
+            time.sleep(0.05)
+
+        if group_alive:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
 
 def run_process_with_timeout(
@@ -496,17 +569,51 @@ def collect_changed_files(
     return sorted(changed), None
 
 
+_FILTER_PLACEHOLDER_RE = re.compile(r'"\{filter\}"|\'\{filter\}\'|\{filter\}')
+_WINDOWS_SHELL_FORBIDDEN_CHARS = frozenset('"%!\r\n\x00')
+
+
+def _quote_shell_filter_expr(filter_expr: str, *, platform_name: Optional[str] = None) -> str:
+    """Safely quote a filter expression for shell execution on POSIX or Windows."""
+    if any(ch in filter_expr for ch in ("\r", "\n", "\x00")):
+        raise ValueError(
+            "--filter に改行または NUL 制御文字は指定できません。"
+        )
+
+    eff_os = platform_name if platform_name is not None else os.name
+    if eff_os == "nt":
+        bad_chars = sorted({ch for ch in filter_expr if ch in _WINDOWS_SHELL_FORBIDDEN_CHARS})
+        if bad_chars or filter_expr.endswith("\\"):
+            detail = ", ".join(repr(c) for c in bad_chars) if bad_chars else "末尾の '\\'"
+            raise ValueError(
+                f"Windows シェル実行 (command: str) の --filter に危険な文字 ({detail}) は使用できません。"
+                "コマンドをリスト形式 (command: [...]) で定義するか、該当文字を除いて指定してください。"
+            )
+        # Inside cmd.exe double quotes, | & > < ^ ( ) and spaces are literal
+        # as long as ", %, !, CR/LF, and trailing backslash are rejected.
+        return f'"{filter_expr}"'
+
+    return shlex.quote(filter_expr)
+
+
 def apply_filter_arg(
     command: str | List[str],
     filter_arg: str,
     filter_expr: str,
+    *,
+    platform_name: Optional[str] = None,
 ) -> str | List[str]:
-    """Attach `filter_arg` (interpolating `{filter}`) to a custom gate command."""
+    """Attach `filter_arg` (safely interpolating `{filter}`) to a custom gate command."""
     if not filter_expr or not filter_arg.strip():
         return list(command) if isinstance(command, list) else command
 
+    if any(ch in filter_expr for ch in ("\r", "\n", "\x00")):
+        raise ValueError("--filter に改行または NUL 制御文字は指定できません。")
+
     if isinstance(command, list):
-        tokens = shlex.split(filter_arg, posix=(os.name != "nt"))
+        # Always split filter_arg with posix=True so quoted placeholders like
+        # '-k "{filter}"' do not retain literal quotes on Windows.
+        tokens = shlex.split(filter_arg, posix=True)
         expanded: List[str] = []
         replaced = False
         for tok in tokens:
@@ -519,24 +626,11 @@ def apply_filter_arg(
             expanded.append(filter_expr)
         return [*command, *expanded]
 
-    # String command executed via shell
-    if "{filter}" in filter_arg:
-        quoted = (
-            filter_expr
-            if ('"{filter}"' in filter_arg or "'{filter}'" in filter_arg)
-            else (
-                f'"{filter_expr}"'
-                if (os.name == "nt" and any(ch.isspace() for ch in filter_expr))
-                else (shlex.quote(filter_expr) if os.name != "nt" else filter_expr)
-            )
-        )
-        suffix = filter_arg.replace("{filter}", quoted)
+    # String command executed via shell: replace outer quotes around {filter} as well
+    quoted = _quote_shell_filter_expr(filter_expr, platform_name=platform_name)
+    if _FILTER_PLACEHOLDER_RE.search(filter_arg):
+        suffix = _FILTER_PLACEHOLDER_RE.sub(lambda _: quoted, filter_arg)
     else:
-        quoted = (
-            f'"{filter_expr}"'
-            if (os.name == "nt" and any(ch.isspace() for ch in filter_expr))
-            else (shlex.quote(filter_expr) if os.name != "nt" else filter_expr)
-        )
         suffix = f"{filter_arg} {quoted}"
     return f"{command} {suffix}"
 
@@ -676,8 +770,19 @@ def _run_core_gate(
                 missing_primary = parsed.get("primary_missing") or []
                 missing_specs = parsed.get("missing_specs") or []
                 broken_links = parsed.get("broken_links") or []
+                outside_links = (
+                    parsed.get("outside_spec_links")
+                    or (parsed.get("validation") or {}).get("outside_spec_links")
+                    or []
+                )
                 toc_err = int(parsed.get("toc_error_count") or 0)
-                error_count = len(missing_primary) + len(missing_specs) + len(broken_links) + toc_err
+                error_count = (
+                    len(missing_primary)
+                    + len(missing_specs)
+                    + len(broken_links)
+                    + len(outside_links)
+                    + toc_err
+                )
                 if not passed and error_count == 0:
                     error_count = 1
                 for item in missing_primary:
@@ -686,9 +791,12 @@ def _run_core_gate(
                     details.append(f"spec_map 不在仕様書: {m}")
                 for bl in broken_links:
                     details.append(f"リンク切れ: {bl.get('source_file', '')}:{bl.get('line', 0)} -> {bl.get('target', '')}")
+                for ol in outside_links:
+                    details.append(f"仕様書外リンク: {ol.get('source_file', '')}:{ol.get('line', 0)} -> {ol.get('target', '')}")
+                outside_part = f", 仕様書外リンク: {len(outside_links)}" if outside_links else ""
                 summary = (
                     f"仕様書同期検証{'合格' if passed else '失敗'} "
-                    f"(Primary未更新: {len(missing_primary)}, リンク切れ: {len(broken_links)}, {exec_res['duration_seconds']}s)"
+                    f"(Primary未更新: {len(missing_primary)}, リンク切れ: {len(broken_links)}{outside_part}, {exec_res['duration_seconds']}s)"
                 )
         elif gate_id == "commit-messages":
             warning_count = int(parsed.get("warning_count") or 0)
@@ -795,7 +903,26 @@ def _run_custom_gate(
             "report": None,
         }
 
-    effective_cmd = apply_filter_arg(gate_cfg["command"], filter_arg, filter_expr)
+    effective_filter = "" if full_mode else filter_expr
+    try:
+        effective_cmd = apply_filter_arg(gate_cfg["command"], filter_arg, effective_filter)
+    except ValueError as exc:
+        status = "FAILED" if required else "WARN"
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "kind": "custom",
+            "required": required,
+            "status": status,
+            "exit_code": 1,
+            "timed_out": False,
+            "duration_seconds": 0.0,
+            "warning_count": 0 if required else 1,
+            "error_count": 1 if required else 0,
+            "summary": f"--filter 引数の検証に失敗しました: {exc}",
+            "details": [str(exc)],
+            "report": None,
+        }
     exec_res = run_process_with_timeout(effective_cmd, cwd=work_dir, timeout_sec=timeout_sec)
 
     if exec_res["start_failed"]:
@@ -904,6 +1031,13 @@ def _normalize_only_gates(
             f"未知のゲート ID が --only-gate に指定されました: {', '.join(unknown)} "
             f"(有効な ID: {', '.join(valid_ids)})",
         )
+    if not requested:
+        valid_ids = [g[0] for g in CORE_GATE_SPECS] + list(custom_gate_ids)
+        return (
+            None,
+            f"--only-gate に有効なゲート ID が指定されていません "
+            f"(有効な ID: {', '.join(valid_ids)})",
+        )
     return requested, None
 
 
@@ -954,6 +1088,9 @@ def run_verify_loop(
 
     if full_mode and only_gates:
         return _error_report("--full 指定時は --only-gate によるゲートスキップは禁止されています。")
+
+    if full_mode and filter_expr.strip():
+        return _error_report("--full 指定時は --filter によるテスト絞り込みは禁止されています。")
 
     try:
         cfg = load_cldd_config(repo_root, config_path=config_path)

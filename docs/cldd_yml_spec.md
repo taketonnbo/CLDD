@@ -283,12 +283,12 @@ gates:
 
 | オプション | 説明 |
 | :--- | :--- |
-| `--full` | 最終完了ゲートモード。`--only-gate` を禁止し、`skip_in_fast`・`when_changed` を無視して全有効コアゲートと全カスタムゲートを実行する。 |
+| `--full` | 最終完了ゲートモード。`--only-gate`・`--filter` の併用を禁止し、`skip_in_fast`・`when_changed` を無視して全有効コアゲートと全カスタムゲートを実行する。 |
 | `--fast` | 高速イテレーションモード。`skip_in_fast: true` のカスタムゲートおよび `when_changed` 不一致ゲートをスキップする。 |
 | `--base <REF>` | 比較元ベースブランチ／コミット（既定: `project.default_branch`）。 |
 | `--prefer-origin-base` | 比較元解決時にローカルより `origin/<base>` を優先する（Git worktree 内では自動有効）。 |
 | `--fetch-base` | 比較元解決前に `git fetch origin <base>` を実行して最新化する。 |
-| `--filter <EXPR>` | `filter_arg` を持つカスタムゲートへ絞り込み引数を差し込む。 |
+| `--filter <EXPR>` | `filter_arg` を持つカスタムゲートへ絞り込み引数を差し込む（`--full` と併用不可）。 |
 | `--only-gate <ID>` | 指定ゲート ID のみ実行する（複数回指定／カンマ区切り可、`--full` と併用不可）。 |
 | `--json-out <PATH>` / `--json` | 構造化 JSON レポートをファイル出力または標準出力する。 |
 | `--no-lock` / `--lock-timeout <SEC>` | 並列ワークツリー間のファイルロック（`<main_repo>/<git.log_dir>/verify_loop.lock`）を制御する。 |
