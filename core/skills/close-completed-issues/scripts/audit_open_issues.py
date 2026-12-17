@@ -73,23 +73,32 @@ def _find_cldd_config_module(repo_root: Path) -> Path | None:
 
 
 def load_cldd_settings(repo_root: Path) -> dict[str, str]:
-    """Load default_branch and epic_label from cldd.yml via cldd_config.py."""
-    default_branch = "main"
-    epic_label = "epic"
+    """Load default_branch and epic_label from cldd.yml via cldd_config.py.
+
+    Raises ValueError / RuntimeError if cldd.yml exists but cannot be loaded or fails validation.
+    """
+    cldd_yml = repo_root / "cldd.yml"
     module_path = _find_cldd_config_module(repo_root)
-    if module_path is not None:
-        try:
-            spec = importlib.util.spec_from_file_location("_cldd_config_audit_issues", module_path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                cfg = mod.load_cldd_config(repo_root)
-                default_branch = str(cfg["project"]["default_branch"])
-                epic_label = str(cfg["github"]["labels"]["epic"])
-                return {"default_branch": default_branch, "epic_label": epic_label}
-        except Exception:
-            pass
-    return {"default_branch": default_branch, "epic_label": epic_label}
+    if module_path is None:
+        if cldd_yml.is_file():
+            raise RuntimeError(
+                f"{cldd_yml} が存在しますが cldd_config.py が見つからないため読み込めませんでした。"
+            )
+        return {"default_branch": "main", "epic_label": "epic"}
+
+    spec = importlib.util.spec_from_file_location("_cldd_config_audit_issues", module_path)
+    if not spec or not spec.loader:
+        if cldd_yml.is_file():
+            raise RuntimeError(f"cldd_config.py ({module_path}) のロードに失敗しました。")
+        return {"default_branch": "main", "epic_label": "epic"}
+
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfg = mod.load_cldd_config(repo_root)
+    return {
+        "default_branch": str(cfg["project"]["default_branch"]),
+        "epic_label": str(cfg["github"]["labels"]["epic"]),
+    }
 
 
 def is_epic_issue(issue: dict[str, Any], epic_label: str = "epic") -> bool:
@@ -449,6 +458,8 @@ def print_report(data: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         description="Audit open GitHub issues against merged PRs and git history (cldd.yml default_branch aware)."
     )
@@ -472,24 +483,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    repo_root = detect_repo_root(args.repo_root)
-    data = audit_issues(
-        base_ref=args.base_ref,
-        issue_limit=args.issue_limit,
-        pr_limit=args.pr_limit,
-        git_limit=args.git_limit,
-        repo_root=repo_root,
-    )
-
-    if args.json_out:
-        Path(args.json_out).write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+    try:
+        repo_root = detect_repo_root(args.repo_root)
+        data = audit_issues(
+            base_ref=args.base_ref,
+            issue_limit=args.issue_limit,
+            pr_limit=args.pr_limit,
+            git_limit=args.git_limit,
+            repo_root=repo_root,
         )
-    if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-    elif not args.json_out:
-        print_report(data)
+
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        elif not args.json_out:
+            print_report(data)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

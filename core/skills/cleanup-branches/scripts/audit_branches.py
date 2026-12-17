@@ -62,19 +62,29 @@ def _find_cldd_config_module(repo_root: Path) -> Path | None:
 
 
 def load_default_branch(repo_root: Path) -> str:
-    """Load project.default_branch from cldd.yml via cldd_config.py (fallback: 'main')."""
+    """Load project.default_branch from cldd.yml via cldd_config.py (fallback: 'main').
+
+    Raises ValueError / RuntimeError if cldd.yml exists but cannot be loaded or fails validation.
+    """
+    cldd_yml = repo_root / "cldd.yml"
     module_path = _find_cldd_config_module(repo_root)
-    if module_path is not None:
-        try:
-            spec = importlib.util.spec_from_file_location("_cldd_config_audit_branches", module_path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                cfg = mod.load_cldd_config(repo_root)
-                return str(cfg["project"]["default_branch"])
-        except Exception:
-            pass
-    return "main"
+    if module_path is None:
+        if cldd_yml.is_file():
+            raise RuntimeError(
+                f"{cldd_yml} が存在しますが cldd_config.py が見つからないため読み込めませんでした。"
+            )
+        return "main"
+
+    spec = importlib.util.spec_from_file_location("_cldd_config_audit_branches", module_path)
+    if not spec or not spec.loader:
+        if cldd_yml.is_file():
+            raise RuntimeError(f"cldd_config.py ({module_path}) のロードに失敗しました。")
+        return "main"
+
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfg = mod.load_cldd_config(repo_root)
+    return str(cfg["project"]["default_branch"])
 
 
 def get_protected_base_branches(default_branch: str) -> set[str]:
@@ -85,21 +95,43 @@ def get_protected_base_branches(default_branch: str) -> set[str]:
 
 
 def resolve_base_ref(
-    preferred: str,
+    preferred: str | None,
     *,
     default_branch: str = "main",
     remote: str = "origin",
     cwd: Path | None = None,
 ) -> str:
-    candidates: list[str] = []
-    for cand in (preferred, f"{remote}/{default_branch}", default_branch, "HEAD"):
-        if cand and cand not in candidates:
-            candidates.append(cand)
-    for candidate in candidates:
-        res = run_cmd(["git", "rev-parse", "--verify", "--quiet", candidate], check=False, cwd=cwd)
+    """Resolve the merge-base reference strictly without falling back to HEAD."""
+    if preferred:
+        res = run_cmd(
+            ["git", "rev-parse", "--verify", "--quiet", f"{preferred}^{{commit}}"],
+            check=False,
+            cwd=cwd,
+        )
         if res.returncode == 0:
-            return candidate
-    raise RuntimeError(f"ベース参照 {preferred} を解決できませんでした。")
+            return preferred
+        raise RuntimeError(
+            f"指定されたベース参照 '{preferred}' を解決できませんでした。"
+            "git fetch を実行するか正しい --base を指定してください。"
+        )
+
+    candidates = [
+        (f"refs/remotes/{remote}/{default_branch}", f"{remote}/{default_branch}"),
+        (f"refs/heads/{default_branch}", default_branch),
+    ]
+    for full_ref, display_ref in candidates:
+        res = run_cmd(["git", "rev-parse", "--verify", "--quiet", full_ref], check=False, cwd=cwd)
+        if res.returncode == 0:
+            return display_ref
+    raise RuntimeError(
+        f"ベース参照 '{remote}/{default_branch}' および '{default_branch}' を解決できませんでした。"
+        "git fetch を実行するか --base で明示指定してください。"
+    )
+
+
+def _resolve_commit_oid(ref: str, *, cwd: Path | None = None) -> str:
+    res = run_cmd(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=cwd)
+    return res.stdout.strip()
 
 
 def is_ancestor(ref: str, base_ref: str, *, cwd: Path | None = None) -> bool:
@@ -191,14 +223,15 @@ def get_remote_branches(remote: str, *, cwd: Path | None = None) -> list[dict[st
 
 
 def get_default_branch_sync_status(
-    base_ref: str,
+    base_commit: str,
     default_branch: str,
     *,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
+    local_ref = f"refs/heads/{default_branch}"
     has_local = (
         run_cmd(
-            ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{default_branch}"],
+            ["git", "rev-parse", "--verify", "--quiet", local_ref],
             check=False,
             cwd=cwd,
         ).returncode
@@ -207,7 +240,7 @@ def get_default_branch_sync_status(
     if not has_local:
         return {"branch": default_branch, "exists": False, "ahead": 0, "behind": 0}
     res = run_cmd(
-        ["git", "rev-list", "--left-right", "--count", f"{default_branch}...{base_ref}"],
+        ["git", "rev-list", "--left-right", "--count", f"{local_ref}...{base_commit}"],
         check=False,
         cwd=cwd,
     )
@@ -226,21 +259,24 @@ def get_default_branch_sync_status(
 
 
 def get_open_prs(*, cwd: Path | None = None) -> tuple[list[dict[str, Any]], str | None]:
-    res = run_cmd(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            "200",
-            "--json",
-            "number,title,headRefName,baseRefName,isDraft,url",
-        ],
-        check=False,
-        cwd=cwd,
-    )
+    try:
+        res = run_cmd(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--limit",
+                "200",
+                "--json",
+                "number,title,headRefName,baseRefName,isDraft,url",
+            ],
+            check=False,
+            cwd=cwd,
+        )
+    except OSError as exc:
+        return [], f"gh CLI の実行に失敗しました: {exc}"
     if res.returncode != 0:
         return [], res.stderr.strip() or "gh pr list failed"
     try:
@@ -250,23 +286,26 @@ def get_open_prs(*, cwd: Path | None = None) -> tuple[list[dict[str, Any]], str 
 
 
 def get_prs_for_head(branch_name: str, *, cwd: Path | None = None) -> list[dict[str, Any]]:
-    res = run_cmd(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--head",
-            branch_name,
-            "--limit",
-            "20",
-            "--json",
-            "number,state,mergedAt,baseRefName,title,url",
-        ],
-        check=False,
-        cwd=cwd,
-    )
+    try:
+        res = run_cmd(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--state",
+                "all",
+                "--head",
+                branch_name,
+                "--limit",
+                "20",
+                "--json",
+                "number,state,mergedAt,baseRefName,title,url",
+            ],
+            check=False,
+            cwd=cwd,
+        )
+    except OSError:
+        return []
     if res.returncode != 0:
         return []
     try:
@@ -284,13 +323,13 @@ def build_report(
 ) -> dict[str, Any]:
     root = repo_root.resolve() if repo_root is not None else detect_repo_root()
     default_branch = load_default_branch(root)
-    preferred_base = base_ref or f"{remote}/{default_branch}"
     resolved_base = resolve_base_ref(
-        preferred_base,
+        base_ref,
         default_branch=default_branch,
         remote=remote,
         cwd=root,
     )
+    base_oid = _resolve_commit_oid(resolved_base, cwd=root)
     protected_bases = get_protected_base_branches(default_branch)
 
     current_branch = get_current_branch(cwd=root)
@@ -318,7 +357,7 @@ def build_report(
 
     local_branches = get_local_branches(cwd=root)
     remote_branches = get_remote_branches(remote, cwd=root)
-    default_branch_sync = get_default_branch_sync_status(resolved_base, default_branch, cwd=root)
+    default_branch_sync = get_default_branch_sync_status(base_oid, default_branch, cwd=root)
 
     def protect_reasons(branch_name: str) -> list[str]:
         reasons: list[str] = []
@@ -343,7 +382,7 @@ def build_report(
     for item in local_branches:
         name = item["name"]
         reasons = protect_reasons(name)
-        merged = is_ancestor(name, resolved_base, cwd=root)
+        merged = is_ancestor(f"refs/heads/{name}", base_oid, cwd=root)
         entry = {**item, "mergedIntoBase": merged, "protectReasons": reasons}
         if reasons:
             protected_local.append(entry)
@@ -360,7 +399,7 @@ def build_report(
         name = item["name"]
         remote_ref = item["remoteRef"]
         reasons = protect_reasons(name)
-        merged = is_ancestor(remote_ref, resolved_base, cwd=root)
+        merged = is_ancestor(f"refs/remotes/{remote_ref}", base_oid, cwd=root)
         entry = {**item, "mergedIntoBase": merged, "protectReasons": reasons}
         if reasons:
             protected_remote.append(entry)
@@ -539,24 +578,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-gh", action="store_true", help="Skip gh CLI PR lookup")
     args = parser.parse_args(argv)
 
-    repo_root = detect_repo_root(args.repo_root)
-    report = build_report(
-        base_ref=args.base,
-        remote=args.remote,
-        skip_gh=args.skip_gh,
-        repo_root=repo_root,
-    )
-
-    if args.json_out:
-        Path(args.json_out).write_text(
-            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+    try:
+        repo_root = detect_repo_root(args.repo_root)
+        report = build_report(
+            base_ref=args.base,
+            remote=args.remote,
+            skip_gh=args.skip_gh,
+            repo_root=repo_root,
         )
 
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
-        print_text_report(report)
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print_text_report(report)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     return 0
 
