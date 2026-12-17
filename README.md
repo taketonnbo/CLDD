@@ -24,8 +24,8 @@ CLDD/
 │   └── cldd_yml_spec.md        # cldd.yml 設定スキーマ仕様書
 ├── core/
 │   ├── rules/                  # CLDD 共通運用ルール（全 6 ファイル → .agents/rules/）
-│   ├── skills/                 # CLDD・開発ループ共通スキル（全 15 スキル → .agents/skills/）
-│   ├── tools/                  # 汎用設定ローダー・検証・ループ運用ツール（→ .cldd/tools/）
+│   ├── skills/                 # CLDD・開発ループ共通スキル（全 16 スキル → .agents/skills/）
+│   ├── tools/                  # 汎用設定ローダー・検証・ループ運用ツール（project_tracker.py 等 → .cldd/tools/）
 │   └── templates/              # 導入先向けテンプレート（common / ja / en）
 └── tests/                      # クロスプラットフォーム単体テスト・移植性検証
 ```
@@ -92,7 +92,7 @@ python init_project.py --target /path/to/your-repo --update --force
 | ファイル | 概要 |
 | :--- | :--- |
 | [core/rules/cldd_rules.md](core/rules/cldd_rules.md) | CLDD 3 層構造、原典 Read-Only 権限分離、3 桁要件 ID 規約、粒度判定 3 試験、異本作成基準 |
-| [core/rules/cldd_loop_rules.md](core/rules/cldd_loop_rules.md) | 自律開発ループ（Inner / Outer Loop）の Verifier 保護、停止条件、専用ワークツリー、独立レビュー、Epic 運用 |
+| [core/rules/cldd_loop_rules.md](core/rules/cldd_loop_rules.md) | 3 階層自律開発ループ（Project / Epic / Dev）の Verifier 保護、停止条件、専用ワークツリー、独立レビュー、`full_auto` 運用 |
 | [core/rules/cldd_branch_rules.md](core/rules/cldd_branch_rules.md) | `cldd.yml` の `project.default_branch` 基準のブランチ命名・派生元・Epic 統合ブランチ・マージフロー |
 | [core/rules/cldd_git_rules.md](core/rules/cldd_git_rules.md) | Semantic Commit 規約、分割コミット粒度、`.gitignore` 保護、コミット前チェック |
 | [core/rules/cldd_issue_pr_rules.md](core/rules/cldd_issue_pr_rules.md) | Issue 5 セクション必須構成、ラベル運用、GitHub Sub-issues 紐づけ、PR 規約、レビュー重要度 4 段階、`gh` UTF-8 規約 |
@@ -100,7 +100,7 @@ python init_project.py --target /path/to/your-repo --update --force
 
 ---
 
-## 共通スキル一覧（`core/skills/`・全 15 スキル）
+## 共通スキル一覧（`core/skills/`・全 16 スキル）
 
 導入先では `.agents/skills/<skill-name>/SKILL.md` として配置されます。
 
@@ -115,19 +115,50 @@ python init_project.py --target /path/to/your-repo --update --force
 | [create-detailed-design](core/skills/create-detailed-design/SKILL.md) | 3 種別（機能別・アーキテクチャ・非機能）詳細設計書・フローチャート／シーケンス図テンプレート |
 | [create-ui-spec](core/skills/create-ui-spec/SKILL.md) | 任意 UI フレームワーク向けの画面設計 UI 仕様書（3 分類・6 セクション）テンプレート |
 
-### GitHub Issue / PR・自律開発ループ系（9 スキル）
+### GitHub Issue / PR・自律開発ループ系（10 スキル）
 
 | スキル | 説明 |
 | :--- | :--- |
+| [run-project-loop](core/skills/run-project-loop/SKILL.md) | 原典完了後からロードマップ策定・Epic/Issue 起票・自動マージ・中間／最終校合までを一気通貫推進する最上位ループ（Project Loop） |
+| [run-epic-loop](core/skills/run-epic-loop/SKILL.md) | Epic 配下の複数子 Issue を依存・並列制御して完遂する外側ループ（Outer Loop） |
+| [run-dev-loop](core/skills/run-dev-loop/SKILL.md) | 単一 Issue 向け自律開発ループ（Inner Loop：実装〜独立レビュー収束〜振り返り） |
 | [generate-detailed-issue](core/skills/generate-detailed-issue/SKILL.md) | 事前調査・5 セクション構成・ラベル確認・GitHub Sub-issues 紐づけを含む Issue 作成・更新 |
 | [create-pr-from-issue](core/skills/create-pr-from-issue/SKILL.md) | Issue 把握・実装・`verify_loop.py --full` 検証・分割コミット・セルフレビュー・PR 作成 |
 | [review-pr](core/skills/review-pr/SKILL.md) | 独立コンテキストによる GitHub PR レビュー・セルフレビュー・インラインコメント投稿 |
 | [address-pr-review](core/skills/address-pr-review/SKILL.md) | PR 指摘取得・妥当性判定・修正・検証・分割 Push・各コメント個別返信 |
-| [run-dev-loop](core/skills/run-dev-loop/SKILL.md) | 単一 Issue 向け自律開発ループ（Inner Loop：実装〜独立レビュー収束〜振り返り） |
-| [run-epic-loop](core/skills/run-epic-loop/SKILL.md) | Epic 配下の複数子 Issue を依存・並列制御して完遂する外側ループ（Outer Loop） |
 | [close-completed-issues](core/skills/close-completed-issues/SKILL.md) | オープン Issue 監査・完了済み通常 Issue クローズ・Epic 進捗最新化（[audit_open_issues.py](core/skills/close-completed-issues/scripts/audit_open_issues.py) 同梱） |
 | [cleanup-branches](core/skills/cleanup-branches/SKILL.md) | `project.default_branch` 基準のマージ済み不要ブランチ安全整理（[audit_branches.py](core/skills/cleanup-branches/scripts/audit_branches.py) 同梱） |
 | [audit-loop-infra](core/skills/audit-loop-infra/SKILL.md) | CLDD ループ基盤・ルール・スキル・仕様書マップの定期棚卸し・スリム化監査 |
+
+---
+
+## 3 階層自律開発ループ（ワークフロー＆主要ツール）
+
+確定済み原典の作成完了後からプロジェクト完了までを、以下の 3 階層自律ループと汎用 Python ツール群（`core/tools/` → 導入先 `.cldd/tools/`）で一気通貫に駆動します。
+
+```mermaid
+flowchart TD
+    CANON["確定済み原典 (spec.canon_dir)<br/>check_canon_guard.py --validate"] --> PROJ["Project Loop: run-project-loop<br/>project_tracker.py で全3桁要件IDを追跡・ロードマップ策定"]
+    PROJ --> PLAN["Epic ＆ サブ Issue 自動起票<br/>(generate-detailed-issue)"]
+    PLAN --> EPIC["Outer Loop: run-epic-loop<br/>epic_tracker.py + worktree_manager.py で並列・依存制御"]
+    EPIC --> DEV["Inner Loop: run-dev-loop<br/>専用 worktree 実装 → verify_loop.py --full → PR作成 → 独立 review-pr 収束"]
+    DEV --> MERGE["Epic 統合ブランチへ直列マージ → ベースブランチ統合 PR<br/>(full_auto 時は CI 全合格後に自動マージ＆整理)"]
+    MERGE --> COLL["中間校合: collate-specs (独立コンテキスト)<br/>project_tracker.py --record-collation"]
+    COLL -->|Missing / Diverged / 未カバー要件あり| PLAN
+    COLL -->|全要件 verified ＆ オープン必須 Issue 0件| DONE["プロジェクト完了: 最終全量検証 ＆ レポート出力"]
+```
+
+| ツール (`core/tools/`) | 役割 |
+| :--- | :--- |
+| [project_tracker.py](core/tools/project_tracker.py) | 確定済み原典から全 3 桁要件 ID を抽出し、GitHub Issue/PR・校合結果（`Matched`/`Missing`/`Diverged`/`Extra`）と突合して進捗永続化・完了判定・次アクション提案を実施 |
+| [epic_tracker.py](core/tools/epic_tracker.py) | Epic 配下の子 Issue 依存関係・並列スロット・統合ブランチ／統合 PR 状態を追跡 |
+| [verify_loop.py](core/tools/verify_loop.py) | 内蔵コアゲート（`canon_guard` / `spec_sync` / `commit_messages`）＋ `cldd.yml` カスタムゲートの一括実行 |
+| [worktree_manager.py](core/tools/worktree_manager.py) | 並列ワーカー・統合検証用の専用ワークツリー作成・一覧・削除・整理 |
+| [sync_branch.py](core/tools/sync_branch.py) | ベースブランチの非破壊マージ同期とコンフリクト検知・ロールバック |
+| [check_canon_guard.py](core/tools/check_canon_guard.py) | 確定済み原典の無断改変ブロックおよび要件 ID 書式・重複・逆向きリンク・階層整合検証 |
+| [check_spec_sync.py](core/tools/check_spec_sync.py) | 実コード変更に対する異本仕様書同期・`spec_map.json` 実在性・相対リンク検証 |
+| [check_commit_messages.py](core/tools/check_commit_messages.py) | Semantic Commit Message 規約検証 |
+| [cldd_config.py](core/tools/cldd_config.py) | `cldd.yml` スキーマ検証・デフォルト解決・標準ライブラリ完結 YAML ローダー |
 
 ---
 
