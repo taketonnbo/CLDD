@@ -51,6 +51,7 @@ EXPECTED_SKILLS = {
     "address-pr-review",
     "run-dev-loop",
     "run-epic-loop",
+    "run-project-loop",
     "close-completed-issues",
     "cleanup-branches",
     "audit-loop-infra",
@@ -118,7 +119,7 @@ FORBIDDEN_WORD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "legacy tools/ path without .cldd/ prefix",
-        re.compile(r"(?<!\.cldd/)(?<!core/)\btools/(?:verify_loop|worktree_manager|sync_branch|epic_tracker|check_)"),
+        re.compile(r"(?<!\.cldd/)(?<!core/)\btools/(?:verify_loop|worktree_manager|sync_branch|epic_tracker|project_tracker|check_)"),
     ),
 )
 
@@ -283,7 +284,7 @@ class TestCorePortability(unittest.TestCase):
                 )
                 self.assertEqual(report.warnings, [])
 
-                # Check all 6 rules and 15 skills were installed and recorded in manifest
+                # Check all 6 rules and 16 skills were installed and recorded in manifest
                 manifest = json.loads((target / ".cldd" / "manifest.json").read_text(encoding="utf-8"))
                 managed = manifest["managed_files"]
                 for rule in EXPECTED_RULES:
