@@ -260,3 +260,35 @@ gates:
       skip_in_fast: false
       required: true
 ```
+
+---
+
+## 5. 汎用 Verifier（`verify_loop.py`）実行仕様
+
+`core/tools/verify_loop.py`（導入先では `.cldd/tools/verify_loop.py`）は、`cldd.yml` を読み込み、内蔵コアゲートとカスタムプラグインゲートを統一実行します。
+
+### 5.1 実行順序とゲート種別
+
+1. **内蔵コアゲート (`gates.core`)**:
+   - `canon-guard`（`check_canon_guard.py`）: 原典ディレクトリの無断改変検知。`--full` または原典ファイル変更時は `--validate` を併用。
+   - `spec-sync`（`check_spec_sync.py --strict`）: `spec_map.json` による主要仕様書同期チェック。`--full` または `spec.link_check_targets` 配下の変更時は `--validate`（`spec_map.json`・任意 `toc.yml`・Markdown 相対リンク検証）を併用。
+   - `commit-messages`（`check_commit_messages.py`）: `base..HEAD` の全コミットに対する規約検証。
+2. **カスタムプラグインゲート (`gates.custom[]`)**:
+   - `cldd.yml` に定義された順序で各ゲートを実行。
+   - `command` が `list[str]` の場合は直接実行（`shell=False`）、`str` の場合はシェル経由（`shell=True`）で実行。
+   - `timeout_sec` 超過時は Windows（`taskkill /T /F`）／POSIX（プロセスグループ `SIGTERM` → `SIGKILL`）でプロセスツリーごと確実に終了。
+   - `required: true` の失敗・タイムアウトは Verifier 全体を失敗（終了コード `1`）、`required: false` は警告（`WARN`）扱い。
+
+### 5.2 主な CLI オプションとモード挙動
+
+| オプション | 説明 |
+| :--- | :--- |
+| `--full` | 最終完了ゲートモード。`--only-gate`・`--filter` の併用を禁止し、`skip_in_fast`・`when_changed` を無視して全有効コアゲートと全カスタムゲートを実行する。 |
+| `--fast` | 高速イテレーションモード。`skip_in_fast: true` のカスタムゲートおよび `when_changed` 不一致ゲートをスキップする。 |
+| `--base <REF>` | 比較元ベースブランチ／コミット（既定: `project.default_branch`）。 |
+| `--prefer-origin-base` | 比較元解決時にローカルより `origin/<base>` を優先する（Git worktree 内では自動有効）。 |
+| `--fetch-base` | 比較元解決前に `git fetch origin <base>` を実行して最新化する。 |
+| `--filter <EXPR>` | `filter_arg` を持つカスタムゲートへ絞り込み引数を差し込む（`--full` と併用不可）。 |
+| `--only-gate <ID>` | 指定ゲート ID のみ実行する（複数回指定／カンマ区切り可、`--full` と併用不可）。 |
+| `--json-out <PATH>` / `--json` | 構造化 JSON レポートをファイル出力または標準出力する。 |
+| `--no-lock` / `--lock-timeout <SEC>` | 並列ワークツリー間のファイルロック（`<main_repo>/<git.log_dir>/verify_loop.lock`）を制御する。 |
