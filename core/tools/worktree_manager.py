@@ -341,6 +341,57 @@ def _emit_output(
             print(f"  - {wt['name']} | {wt.get('branch') or '(detached)'} | {dirty_label} | {wt['path']}")
 
 
+def resolve_and_validate_worktrees_root(
+    main_repo_root: Path,
+    worktree_dir_rel: str,
+) -> Path:
+    """Resolve `git.worktree_dir` and enforce that it is a strict safe subdirectory of `main_repo_root`."""
+    raw = worktree_dir_rel.strip()
+    if not raw:
+        raise RuntimeError("git.worktree_dir は空でないリポジトリ内相対パスを指定してください。")
+
+    main_root = main_repo_root.resolve()
+    git_dir = resolve_main_git_dir(main_root).resolve()
+    candidate_raw = main_root / raw
+
+    if candidate_raw.is_symlink():
+        raise RuntimeError(
+            f"git.worktree_dir ({worktree_dir_rel!r}) にシンボリックリンクは指定できません。"
+        )
+
+    resolved = candidate_raw.resolve()
+    if resolved == main_root:
+        raise RuntimeError(
+            f"git.worktree_dir ({worktree_dir_rel!r}) にリポジトリルート自身は指定できません。"
+        )
+    if not resolved.is_relative_to(main_root):
+        raise RuntimeError(
+            f"git.worktree_dir ({worktree_dir_rel!r}) がリポジトリルート外 ({resolved}) を指しています。"
+        )
+    if resolved == git_dir or resolved.is_relative_to(git_dir):
+        raise RuntimeError(
+            f"git.worktree_dir ({worktree_dir_rel!r}) に .git ディレクトリ配下は指定できません。"
+        )
+    rel_parts = resolved.relative_to(main_root).parts
+    if any(part.lower() == ".git" for part in rel_parts):
+        raise RuntimeError(
+            f"git.worktree_dir ({worktree_dir_rel!r}) に .git を含むパスは指定できません。"
+        )
+
+    return resolved
+
+
+def _is_safe_worktree_child(child: Path, worktrees_root: Path) -> bool:
+    """Return True iff `child` is a non-symlink path strictly nested inside `worktrees_root`."""
+    if child.is_symlink():
+        return False
+    try:
+        resolved = child.resolve()
+    except OSError:
+        return False
+    return resolved != worktrees_root and resolved.is_relative_to(worktrees_root)
+
+
 def execute_action(
     action: str,
     *,
@@ -371,7 +422,7 @@ def execute_action(
         worktree_dir_rel = cfg["git"]["worktree_dir"]
         allowed_branch_types = list(cfg["git"]["branch_types"])
         effective_base_branch = base_branch if base_branch is not None else cfg["project"]["default_branch"]
-        worktrees_root = (main_repo_root / worktree_dir_rel).resolve()
+        worktrees_root = resolve_and_validate_worktrees_root(main_repo_root, worktree_dir_rel)
 
         if action == "list":
             worktrees = get_managed_worktrees(main_repo_root, worktree_dir_rel)
@@ -533,7 +584,12 @@ def execute_action(
 
         if action == "remove":
             target = resolve_target("remove", issue_number, epic_number)
-            target_path = (worktrees_root / target["name"]).resolve()
+            raw_target_path = worktrees_root / target["name"]
+            if raw_target_path.is_symlink():
+                raise RuntimeError(f"削除対象がシンボリックリンクのため安全のため中止しました: {raw_target_path}")
+            target_path = raw_target_path.resolve()
+            if target_path == worktrees_root or not target_path.is_relative_to(worktrees_root):
+                raise RuntimeError(f"削除対象がワークツリー管理ディレクトリ外を指しています: {target_path}")
 
             rm_args = ["worktree", "remove"]
             if force:
@@ -545,7 +601,12 @@ def execute_action(
                 managed = get_managed_worktrees(main_repo_root, worktree_dir_rel)
                 target_key = normalize_path_key(target_path)
                 is_registered = any(normalize_path_key(wt["path"]) == target_key for wt in managed)
-                if not is_registered and target_path.exists() and force:
+                if (
+                    not is_registered
+                    and raw_target_path.exists()
+                    and force
+                    and _is_safe_worktree_child(raw_target_path, worktrees_root)
+                ):
                     remove_directory_safe(target_path)
                 else:
                     detail = (rm_err.strip() + " " + rm_out.strip()).strip()
@@ -555,7 +616,11 @@ def execute_action(
             if p_rc != 0:
                 raise RuntimeError(f"git worktree prune に失敗しました: {p_err.strip()}")
 
-            if force and target_path.exists():
+            if (
+                force
+                and raw_target_path.exists()
+                and _is_safe_worktree_child(raw_target_path, worktrees_root)
+            ):
                 remove_directory_safe(target_path)
 
             after_worktrees = get_managed_worktrees(main_repo_root, worktree_dir_rel)
@@ -593,7 +658,11 @@ def execute_action(
 
             if worktrees_root.is_dir():
                 for child in sorted(worktrees_root.iterdir()):
+                    if child.is_symlink():
+                        continue
                     if not child.is_dir():
+                        continue
+                    if not _is_safe_worktree_child(child, worktrees_root):
                         continue
                     child_key = normalize_path_key(child)
                     if child_key not in registered_keys:

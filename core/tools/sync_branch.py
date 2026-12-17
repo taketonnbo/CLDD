@@ -122,19 +122,13 @@ def sync_branch(
         if br_rc == 0 and br_out.strip():
             current_branch = br_out.strip().splitlines()[0].strip()
 
-        # Resolve default base branch from cldd.yml when not explicitly passed
-        effective_base = base_branch
-        if effective_base is None:
-            cfg = load_cldd_config(repo_top, config_path=config_path)
-            effective_base = cfg["project"]["default_branch"]
-
-        norm_base = _normalize_branch_name(effective_base)
-        if not norm_base:
-            raise RuntimeError("--base には空でないブランチ名を指定してください。")
-        base_ref = f"origin/{norm_base}"
-
-        # --abort: rollback in-progress merge
+        # --abort: rollback in-progress merge BEFORE loading cldd.yml so rollback
+        # still succeeds even if cldd.yml itself has merge conflict markers.
         if abort:
+            if base_branch is not None:
+                norm_abort_base = _normalize_branch_name(base_branch)
+                base_ref = f"origin/{norm_abort_base}" if norm_abort_base else ""
+
             mh_rc, _, _ = run_git(
                 ["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=resolved_dir, timeout=15
             )
@@ -160,6 +154,17 @@ def sync_branch(
                 },
                 0,
             )
+
+        # Resolve default base branch from cldd.yml when not explicitly passed
+        effective_base = base_branch
+        if effective_base is None:
+            cfg = load_cldd_config(repo_top, config_path=config_path)
+            effective_base = cfg["project"]["default_branch"]
+
+        norm_base = _normalize_branch_name(effective_base)
+        if not norm_base:
+            raise RuntimeError("--base には空でないブランチ名を指定してください。")
+        base_ref = f"origin/{norm_base}"
 
         # Ensure working tree is clean
         st_rc, st_out, st_err = run_git(["status", "--porcelain"], cwd=resolved_dir, timeout=15)
