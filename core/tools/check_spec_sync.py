@@ -14,7 +14,7 @@ dynamically loaded from `cldd.yml` via `cldd_config.load_cldd_config()`.
 from __future__ import annotations
 
 import argparse
-import fnmatch
+from functools import lru_cache
 import json
 import re
 import subprocess
@@ -103,28 +103,61 @@ def is_canon_sync_excluded(
     return any(is_under_dir(path_str, d) for d in excluded_dirs if normalize_path(d))
 
 
+@lru_cache(maxsize=512)
+def _compile_glob_pattern(norm_pattern: str) -> re.Pattern[str]:
+    """Compile a normalized POSIX glob pattern into a strict path-aware regex."""
+    out: List[str] = [r"\A"]
+    i = 0
+    n = len(norm_pattern)
+    while i < n:
+        if norm_pattern.startswith("**/", i):
+            out.append("(?:.+/)?")
+            i += 3
+        elif norm_pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif norm_pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif norm_pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif norm_pattern[i] == "[":
+            j = i + 1
+            if j < n and norm_pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and norm_pattern[j] == "]":
+                j += 1
+            while j < n and norm_pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                body = norm_pattern[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                if body.startswith("^"):
+                    if "/" not in body[1:]:
+                        body = "^/" + body[1:]
+                else:
+                    body = body.replace("/", "")
+                out.append(f"[{body}]" if body else "(?!)")
+                i = j + 1
+        else:
+            out.append(re.escape(norm_pattern[i]))
+            i += 1
+    out.append(r"\Z")
+    return re.compile("".join(out))
+
+
 def match_pattern(file_path: str, pattern: str) -> bool:
-    """Match a POSIX path against a glob pattern supporting `**`."""
+    """Match a POSIX path against a glob pattern (`*` does not cross `/`, multiple `**` supported)."""
     norm_path = normalize_path(file_path)
     norm_pattern = normalize_path(pattern)
-
-    if "**" in norm_pattern:
-        prefix, _, suffix = norm_pattern.partition("**")
-        if prefix and not norm_path.startswith(prefix):
-            return False
-        remainder = norm_path[len(prefix):]
-        suffix = suffix.lstrip("/")
-        if not suffix:
-            return True
-        if fnmatch.fnmatch(remainder, suffix):
-            return True
-        parts = remainder.split("/")
-        for i in range(len(parts)):
-            if fnmatch.fnmatch("/".join(parts[i:]), suffix):
-                return True
+    if not norm_pattern:
         return False
-
-    return fnmatch.fnmatch(norm_path, norm_pattern)
+    return _compile_glob_pattern(norm_pattern).match(norm_path) is not None
 
 
 def matches_entry(file_path: str, entry: Dict[str, Any]) -> bool:
@@ -1179,6 +1212,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_obj["missing_specs"] = val_payload["missing_specs"]
         output_obj["broken_link_count"] = val_payload["broken_link_count"]
         output_obj["broken_links"] = val_payload["broken_links"]
+        output_obj["outside_spec_links_checked"] = val_payload["outside_spec_links_checked"]
+        output_obj["outside_spec_link_count"] = val_payload["outside_spec_link_count"]
+        output_obj["outside_spec_links"] = val_payload["outside_spec_links"]
         output_obj["toc_exists"] = val_payload["toc_exists"]
         output_obj["toc_error_count"] = val_payload["toc_error_count"]
 
