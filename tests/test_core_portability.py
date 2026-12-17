@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -296,11 +296,14 @@ class TestCorePortability(unittest.TestCase):
                     self.assertIn(rel, managed)
 
                 # Validate relative links inside installed .agents/rules, .agents/skills, AGENTS.md, and specs
+                spec_dir = target / ("設計" if lang == "ja" else "docs/specs")
                 installed_mds = (
                     sorted((target / ".agents" / "rules").rglob("*.md"))
                     + sorted((target / ".agents" / "skills").rglob("*.md"))
+                    + sorted(spec_dir.rglob("*.md"))
                     + [target / "AGENTS.md"]
                 )
+                self.assertTrue(list(spec_dir.rglob("*.md")), f"Expected generated spec markdowns in {spec_dir}")
                 broken = _find_broken_relative_links(installed_mds, target)
                 self.assertEqual(
                     broken,
@@ -381,8 +384,8 @@ class TestAuditBranchesScript(unittest.TestCase):
             self.assertEqual(merged_names, {"feat/10-merged"})
             self.assertEqual(unmerged_names, {"feat/11-wip"})
 
-            # Verify CLI --repo-root + --skip-gh + --json-out
-            out_json = Path(tmp) / "branches_report.json"
+            # Verify CLI --repo-root + --skip-gh + --json-out (including nested dir creation)
+            out_json = Path(tmp) / "nested" / "logs" / "branches_report.json"
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = self.mod.main(
@@ -393,6 +396,88 @@ class TestAuditBranchesScript(unittest.TestCase):
             loaded = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(loaded["defaultBranch"], "trunk")
             self.assertEqual(loaded["summary"]["mergedLocalCount"], 1)
+
+    def test_resolve_base_ref_rejects_missing_explicit_base_and_never_falls_back_to_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "strict_base_repo"
+            self._init_temp_git_repo(repo, default_branch="develop")
+
+            # Explicit nonexistent --base must raise RuntimeError (no fallback)
+            with self.assertRaises(RuntimeError):
+                self.mod.resolve_base_ref("origin/does-not-exist", default_branch="develop", cwd=repo)
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = self.mod.main(
+                    ["--repo-root", str(repo), "--base", "origin/does-not-exist", "--skip-gh"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("origin/does-not-exist", err_buf.getvalue())
+
+            # Switch to another branch and point cldd.yml to a non-existent default_branch:
+            # must NOT fall back to HEAD!
+            _git(repo, "checkout", "-b", "feat/99-only-branch")
+            (repo / "cldd.yml").write_text(
+                'schema_version: 1\nproject:\n  name: "sample"\n  default_branch: "missing-base"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                self.mod.build_report(base_ref=None, remote="origin", skip_gh=True, repo_root=repo)
+
+    def test_gh_cli_missing_degrades_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "no_gh_repo"
+            self._init_temp_git_repo(repo, default_branch="main")
+
+            real_run_cmd = self.mod.run_cmd
+
+            def fake_run_cmd(cmd: list[str], *, check: bool = True, cwd: Path | None = None) -> Any:
+                if cmd[0] == "gh":
+                    raise FileNotFoundError("gh not found")
+                return real_run_cmd(cmd, check=check, cwd=cwd)
+
+            with mock.patch.object(self.mod, "run_cmd", side_effect=fake_run_cmd):
+                report = self.mod.build_report(
+                    base_ref=None, remote="origin", skip_gh=False, repo_root=repo
+                )
+                self.assertIsNotNone(report["ghWarning"])
+                self.assertIn("gh CLI", report["ghWarning"])
+                self.assertEqual(self.mod.get_prs_for_head("feat/1-test", cwd=repo), [])
+
+    def test_invalid_cldd_yml_fails_explicitly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "bad_cldd_repo"
+            self._init_temp_git_repo(repo, default_branch="main")
+            (repo / "cldd.yml").write_text(
+                "schema_version: 999\nunknown_key: true\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                self.mod.load_default_branch(repo)
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = self.mod.main(["--repo-root", str(repo), "--skip-gh"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Error:", err_buf.getvalue())
+
+    def test_unambiguous_ref_when_directory_shares_branch_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "same_name_dir_repo"
+            self._init_temp_git_repo(repo, default_branch="main")
+
+            # Create a directory named "docs" and also a merged branch named "docs"
+            _git(repo, "checkout", "-b", "docs")
+            (repo / "docs").mkdir()
+            (repo / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            _git(repo, "add", "docs/guide.md")
+            _git(repo, "commit", "-m", "docs: #20 add guide")
+            _git(repo, "checkout", "main")
+            _git(repo, "merge", "--no-ff", "docs", "-m", "Merge docs")
+
+            report = self.mod.build_report(base_ref=None, remote="origin", skip_gh=True, repo_root=repo)
+            merged_names = {b["name"] for b in report["mergedLocal"]}
+            self.assertIn("docs", merged_names)
 
 
 class TestAuditOpenIssuesScript(unittest.TestCase):
@@ -530,6 +615,31 @@ class TestAuditOpenIssuesScript(unittest.TestCase):
             non_epic = data["nonEpics"][0]
             self.assertEqual(non_epic["number"], 3)
             self.assertEqual(len(non_epic["matchedOpenPrs"]), 1)
+
+            # Verify CLI --json-out creates nested parent directories automatically
+            out_json = Path(tmp) / "nested" / "logs" / "issues_report.json"
+            with mock.patch.object(self.mod, "run_cmd", side_effect=fake_run_cmd):
+                rc = self.mod.main(["--repo-root", str(repo), "--json-out", str(out_json)])
+            self.assertEqual(rc, 0)
+            written = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(written["defaultBranch"], "develop")
+
+    def test_invalid_cldd_yml_fails_explicitly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "bad_cldd_issues_repo"
+            repo.mkdir()
+            (repo / "cldd.yml").write_text(
+                "schema_version: 999\nproject:\n  default_branch: 123\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                self.mod.load_cldd_settings(repo)
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = self.mod.main(["--repo-root", str(repo)])
+            self.assertEqual(rc, 1)
+            self.assertIn("Error:", err_buf.getvalue())
 
 
 if __name__ == "__main__":
