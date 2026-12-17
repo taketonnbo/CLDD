@@ -246,20 +246,64 @@ def _parse_scalar(raw: str) -> Any:
         if not (val.endswith('"') and len(val) >= 2):
             raise ClddConfigError(f"Unclosed double-quoted YAML string: {val!r}")
         try:
-            return json.loads(val)
+            decoded, end_idx = json.JSONDecoder().raw_decode(val)
         except json.JSONDecodeError as exc:
             raise ClddConfigError(f"Invalid double-quoted YAML string {val!r}: {exc}") from exc
+        if end_idx != len(val) or not isinstance(decoded, str):
+            raise ClddConfigError(f"Trailing characters after double-quoted YAML string: {val!r}")
+        return decoded
 
     # Single-quoted string (YAML escapes single quote as '')
     if val.startswith("'"):
         if not (val.endswith("'") and len(val) >= 2):
             raise ClddConfigError(f"Unclosed single-quoted YAML string: {val!r}")
-        return val[1:-1].replace("''", "'")
+        chars: list[str] = []
+        i = 1
+        n = len(val)
+        while i < n:
+            if val[i] == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                if i == n - 1:
+                    return "".join(chars)
+                raise ClddConfigError(
+                    f"Unexpected characters after closing single quote: {val!r}"
+                )
+            chars.append(val[i])
+            i += 1
+        raise ClddConfigError(f"Unclosed single-quoted YAML string: {val!r}")
 
     # Flow sequence [...]
     if val.startswith("["):
         if not val.endswith("]"):
             raise ClddConfigError(f"Unclosed flow sequence in YAML value: {val!r}")
+        # Verify the opening '[' matches the final ']' (reject '[1][2]')
+        depth = 0
+        in_s = False
+        in_d = False
+        esc = False
+        for idx, ch in enumerate(val):
+            if esc:
+                esc = False
+                continue
+            if in_d and ch == "\\":
+                esc = True
+                continue
+            if ch == "'" and not in_d:
+                in_s = not in_s
+            elif ch == '"' and not in_s:
+                in_d = not in_d
+            elif not in_s and not in_d:
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0 and idx != len(val) - 1:
+                        raise ClddConfigError(
+                            f"Unexpected trailing characters after flow sequence: {val!r}"
+                        )
         inner = val[1:-1].strip()
         if not inner:
             return []
@@ -269,6 +313,30 @@ def _parse_scalar(raw: str) -> Any:
     if val.startswith("{"):
         if not val.endswith("}"):
             raise ClddConfigError(f"Unclosed flow mapping in YAML value: {val!r}")
+        depth = 0
+        in_s = False
+        in_d = False
+        esc = False
+        for idx, ch in enumerate(val):
+            if esc:
+                esc = False
+                continue
+            if in_d and ch == "\\":
+                esc = True
+                continue
+            if ch == "'" and not in_d:
+                in_s = not in_s
+            elif ch == '"' and not in_s:
+                in_d = not in_d
+            elif not in_s and not in_d:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0 and idx != len(val) - 1:
+                        raise ClddConfigError(
+                            f"Unexpected trailing characters after flow mapping: {val!r}"
+                        )
         inner = val[1:-1].strip()
         if not inner:
             return {}
@@ -359,13 +427,10 @@ def parse_yaml_fallback(text: str) -> Any:
                 items.append(item)
                 continue
 
-            # Inline mapping item under list dash: "- key: value"
+            # Inline mapping item under list dash: "- key: value" or '- "key": value'
             sep = _find_key_value_separator(after_dash)
             if sep >= 0 and not (
-                after_dash.startswith('"')
-                or after_dash.startswith("'")
-                or after_dash.startswith("[")
-                or after_dash.startswith("{")
+                after_dash.startswith("[") or after_dash.startswith("{")
             ):
                 key = _parse_key(after_dash[:sep])
                 rest = after_dash[sep + 1 :].strip()
@@ -377,6 +442,12 @@ def parse_yaml_fallback(text: str) -> Any:
                 else:
                     if idx < len(tokens) and tokens[idx][1] > item_indent:
                         entry[key], idx = parse_block(idx, item_indent + 1)
+                    elif (
+                        idx < len(tokens)
+                        and tokens[idx][1] == item_indent
+                        and (tokens[idx][2] == "-" or tokens[idx][2].startswith("- "))
+                    ):
+                        entry[key], idx = parse_list(idx, item_indent)
                     else:
                         entry[key] = None
                 # Continue reading sibling keys of this list-item mapping
@@ -582,13 +653,21 @@ def _require_int(
 
 
 def _require_str_list(
-    path: str, value: Any, errors: list[str], *, allow_empty: bool = True
+    path: str,
+    value: Any,
+    errors: list[str],
+    *,
+    allow_empty: bool = True,
+    allow_blank_items: bool = False,
 ) -> list[str] | None:
     if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
         errors.append(f"'{path}' must be a list of strings.")
         return None
     if not allow_empty and len(value) == 0:
         errors.append(f"'{path}' must not be empty.")
+        return None
+    if not allow_blank_items and any(not x.strip() for x in value):
+        errors.append(f"'{path}' must not contain empty or whitespace-only items.")
         return None
     return list(value)
 
@@ -614,9 +693,9 @@ def validate_and_resolve_config(
             errors.append("'schema_version' is required and must be 1.")
     else:
         sv = raw_data["schema_version"]
-        if isinstance(sv, bool) or sv != SUPPORTED_SCHEMA_VERSION:
+        if type(sv) is not int or sv != SUPPORTED_SCHEMA_VERSION:
             errors.append(
-                f"'schema_version' must be {SUPPORTED_SCHEMA_VERSION}, got {sv!r}."
+                f"'schema_version' must be integer {SUPPORTED_SCHEMA_VERSION}, got {sv!r}."
             )
 
     # Determine language first to resolve language-dependent spec defaults
@@ -845,7 +924,7 @@ def validate_and_resolve_config(
                         elif (
                             isinstance(raw_cmd, list)
                             and len(raw_cmd) > 0
-                            and all(isinstance(x, str) and x for x in raw_cmd)
+                            and all(isinstance(x, str) and x.strip() for x in raw_cmd)
                         ):
                             cmd_valid = list(raw_cmd)
                         else:
