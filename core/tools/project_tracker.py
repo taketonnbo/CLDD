@@ -9,7 +9,7 @@ collation verdicts (`Matched` / `Missing` / `Diverged` / `Extra`), persists prog
 `<git.log_dir>/project_loop_state.json`, and recommends prioritized next actions for the
 top-level `run-project-loop` skill.
 
-Requires only the Python 3.11+ standard library.
+Requires only the Python 3.9+ standard library.
 """
 
 from __future__ import annotations
@@ -94,8 +94,9 @@ _PR_CLOSES_ISSUE_RE = re.compile(
     r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)",
     re.IGNORECASE,
 )
-_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _OPTIONAL_ISSUE_LABELS: Set[str] = {"needs-triage", "wontfix", "要確認"}
+_GH_LIST_LIMIT = 500
 
 
 class ProjectTrackerError(ValueError):
@@ -104,6 +105,24 @@ class ProjectTrackerError(ValueError):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string and normalize it to UTC (Python 3.9+ compatible)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _tool_rel_prefix(repo_root: Path) -> str:
@@ -285,12 +304,33 @@ def scan_canon_requirements(
         warnings.append(f"原典ディレクトリ '{canon_norm}' が存在しません。")
         return [], warnings
 
+    md_files_unsorted: List[Path] = []
+    for candidate_path in canon_root.rglob("*"):
+        if candidate_path.suffix.lower() != ".md":
+            continue
+        if not candidate_path.is_file():
+            if candidate_path.is_symlink():
+                warnings.append(
+                    f"リンク切れシンボリックリンクをスキップしました: {candidate_path}"
+                )
+            continue
+        resolved_path = candidate_path.resolve()
+        try:
+            resolved_path.relative_to(canon_root)
+            resolved_path.relative_to(root)
+        except ValueError:
+            try:
+                rel_link = candidate_path.relative_to(root).as_posix()
+            except ValueError:
+                rel_link = str(candidate_path)
+            warnings.append(
+                f"原典ディレクトリ外を指すシンボリックリンクをスキップしました: {rel_link}"
+            )
+            continue
+        md_files_unsorted.append(resolved_path)
+
     md_files = sorted(
-        (
-            p.resolve()
-            for p in canon_root.rglob("*")
-            if p.is_file() and p.suffix.lower() == ".md"
-        ),
+        md_files_unsorted,
         key=lambda p: p.relative_to(root).as_posix(),
     )
 
@@ -460,7 +500,7 @@ def sync_github_live(
         "--state",
         "all",
         "--limit",
-        "500",
+        str(_GH_LIST_LIMIT),
         "--json",
         "number,title,body,state,url,labels",
     ]
@@ -471,7 +511,7 @@ def sync_github_live(
         "--state",
         "all",
         "--limit",
-        "500",
+        str(_GH_LIST_LIMIT),
         "--json",
         "number,title,body,state,isDraft,headRefName,baseRefName,url,mergedAt",
     ]
@@ -548,6 +588,15 @@ def sync_github_live(
             warnings,
         )
 
+    if len(raw_issues) >= _GH_LIST_LIMIT:
+        warnings.append(
+            f"GitHub Issue 一覧が取得上限 ({_GH_LIST_LIMIT} 件) に達しました。一部 Issue が切り詰められている可能性があります。"
+        )
+    if len(raw_prs) >= _GH_LIST_LIMIT:
+        warnings.append(
+            f"GitHub PR 一覧が取得上限 ({_GH_LIST_LIMIT} 件) に達しました。一部 PR が切り詰められている可能性があります。"
+        )
+
     issues_map: Dict[str, Dict[str, Any]] = {}
     issue_req_ids: Dict[int, List[str]] = {}
     open_required_issues: List[int] = []
@@ -590,7 +639,8 @@ def sync_github_live(
         merged_at = item.get("mergedAt")
         state = "MERGED" if (raw_state == "MERGED" or bool(merged_at)) else raw_state
         linked_issues: List[int] = []
-        for m in _PR_CLOSES_ISSUE_RE.finditer(body):
+        body_without_fences = _strip_fenced_code_blocks(body)
+        for m in _PR_CLOSES_ISSUE_RE.finditer(body_without_fences):
             inum = int(m.group(1))
             if inum not in linked_issues:
                 linked_issues.append(inum)
@@ -835,6 +885,32 @@ def load_state_file(state_path: Path) -> Optional[Dict[str, Any]]:
         raise ProjectTrackerError(
             f"状態ファイルの 'extra_findings' が不正な型です ({type(data['extra_findings']).__name__})。"
         )
+
+    raw_github = data.get("github")
+    if isinstance(raw_github, dict):
+        for nested_dict_key in ("issues", "prs"):
+            if (
+                nested_dict_key in raw_github
+                and raw_github[nested_dict_key] is not None
+                and not isinstance(raw_github[nested_dict_key], dict)
+            ):
+                raise ProjectTrackerError(
+                    f"状態ファイルの 'github.{nested_dict_key}' が不正な型です "
+                    f"({type(raw_github[nested_dict_key]).__name__})。"
+                )
+        raw_open_req = raw_github.get("open_required_issues")
+        if raw_open_req is not None:
+            if not isinstance(raw_open_req, list) or not all(
+                isinstance(x, int) and not isinstance(x, bool) for x in raw_open_req
+            ):
+                raise ProjectTrackerError(
+                    "状態ファイルの 'github.open_required_issues' は整数配列である必要があります。"
+                )
+        raw_err = raw_github.get("error")
+        if raw_err is not None and not isinstance(raw_err, str):
+            raise ProjectTrackerError(
+                f"状態ファイルの 'github.error' が不正な型です ({type(raw_err).__name__})。"
+            )
     return data
 
 
@@ -869,6 +945,26 @@ def save_state_atomic(state_path: Path, state: Dict[str, Any]) -> None:
         raise
 
 
+def _find_post_collation_merged_prs(
+    rel_prs: Sequence[Dict[str, Any]],
+    collation: Optional[Dict[str, Any]],
+) -> List[int]:
+    """Return merged PR numbers whose `merged_at` timestamp is strictly newer than `collation.recorded_at`."""
+    if not isinstance(collation, dict):
+        return []
+    recorded_dt = _parse_iso_utc(collation.get("recorded_at"))
+    if recorded_dt is None:
+        return []
+    newer: List[int] = []
+    for pr in rel_prs:
+        if str(pr.get("state", "")).upper() != "MERGED":
+            continue
+        merged_dt = _parse_iso_utc(pr.get("merged_at"))
+        if merged_dt is not None and merged_dt > recorded_dt:
+            newer.append(int(pr["number"]))
+    return newer
+
+
 def classify_requirement_status(
     req_id: str,
     *,
@@ -878,6 +974,7 @@ def classify_requirement_status(
     merged_prs: Sequence[int],
     collation: Optional[Dict[str, Any]],
     blocked: Optional[Dict[str, Any]],
+    post_collation_merged_prs: Sequence[int] = (),
 ) -> Tuple[str, str]:
     """Determine requirement status and human-readable reason."""
     if blocked is not None:
@@ -890,6 +987,9 @@ def classify_requirement_status(
         if open_prs:
             prs_str = ", ".join(f"PR #{p}" for p in open_prs)
             return "in_progress", f"校合一致済みだが進行中 PR ({prs_str}) が存在"
+        if post_collation_merged_prs:
+            prs_str = ", ".join(f"PR #{p}" for p in post_collation_merged_prs)
+            return "implemented", f"校合一致後に新規マージされた PR ({prs_str}) あり・再校合待ち"
         return "verified", "校合一致 (Matched) 確認済み"
 
     if verdict in ("Diverged", "Missing"):
@@ -897,6 +997,9 @@ def classify_requirement_status(
         if open_prs:
             prs_str = ", ".join(f"PR #{p}" for p in open_prs)
             return "in_progress", f"{label} の修復 PR ({prs_str}) 進行中"
+        if post_collation_merged_prs:
+            prs_str = ", ".join(f"PR #{p}" for p in post_collation_merged_prs)
+            return "implemented", f"{label} の修復 PR ({prs_str}) マージ済み・再校合待ち"
         if open_issues:
             iss_str = ", ".join(f"#{i}" for i in open_issues)
             return "planned", f"{label} の修復 Issue ({iss_str}) 起票済み"
@@ -1096,12 +1199,37 @@ def compute_next_actions(
             }
         )
 
-    # 7. Open required GitHub issues remaining even if requirements are verified
+    # 7. GitHub sync required (failed or not yet synced in online mode)
+    github_sync_verified = bool(summary.get("github_sync_verified", True))
+    if (
+        len(requirements) > 0
+        and summary["verified"] == summary["total"]
+        and not extra_findings
+        and not github_sync_verified
+    ):
+        err_detail = str(github_state.get("error") or "").strip()
+        reason_part = f"（エラー: {err_detail}）" if err_detail else "（未同期）"
+        actions.append(
+            {
+                "priority": 7,
+                "action": "sync_github",
+                "requirement_ids": [],
+                "areas": [],
+                "command_hint": f"python {tools_prefix}/project_tracker.py --sync-github --status",
+                "summary": (
+                    f"全原典要件は verified ですが、GitHub 同期が確認できていません{reason_part}。"
+                    "--sync-github で再同期し、オープンな必須 Issue が 0 件であることを確認してください。"
+                ),
+            }
+        )
+
+    # 8. Open required GitHub issues remaining even if requirements are verified
     open_required = github_state.get("open_required_issues") or []
     if (
         len(requirements) > 0
         and summary["verified"] == summary["total"]
         and not extra_findings
+        and github_sync_verified
         and open_required
     ):
         iss_str = ", ".join(f"#{n}" for n in open_required[:10])
@@ -1119,7 +1247,7 @@ def compute_next_actions(
             }
         )
 
-    # 8. Project completed
+    # 9. Project completed
     if summary["project_completed"]:
         actions.append(
             {
@@ -1330,6 +1458,7 @@ def build_project_state(
 
         collation = collation_records.get(rid)
         blocked = blocked_overrides.get(rid)
+        post_collation_merged = _find_post_collation_merged_prs(rel_prs, collation)
 
         status, status_reason = classify_requirement_status(
             rid,
@@ -1339,6 +1468,7 @@ def build_project_state(
             merged_prs=merged_pr_nums,
             collation=collation,
             blocked=blocked,
+            post_collation_merged_prs=post_collation_merged,
         )
 
         requirements_out.append(
@@ -1377,6 +1507,9 @@ def build_project_state(
         if isinstance(r.get("collation"), dict) and r["collation"].get("verdict") == "Diverged"
     )
     open_required = github_state.get("open_required_issues") or []
+    has_gh_error = bool(str(github_state.get("error") or "").strip())
+    has_synced_at = bool(github_state.get("synced_at"))
+    github_sync_verified = (not has_gh_error) and (has_synced_at or offline)
 
     completion_pct = round((status_counts["verified"] / total) * 100.0, 1) if total > 0 else 0.0
     impl_or_ver_pct = (
@@ -1392,6 +1525,7 @@ def build_project_state(
         and collation_diverged == 0
         and len(extra_findings_list) == 0
         and len(open_required) == 0
+        and github_sync_verified
     )
 
     by_area: Dict[str, Dict[str, int]] = {}
@@ -1411,6 +1545,7 @@ def build_project_state(
         "collation_missing": collation_missing,
         "collation_diverged": collation_diverged,
         "open_required_issues_count": len(open_required),
+        "github_sync_verified": github_sync_verified,
         "completion_percent": completion_pct,
         "implemented_or_verified_percent": impl_or_ver_pct,
         "project_completed": project_completed,
