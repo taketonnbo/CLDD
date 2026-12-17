@@ -304,6 +304,106 @@ class TestInitProject(unittest.TestCase):
             self.assertEqual(cfg["project"]["default_branch"], "develop")
             self.assertEqual(cfg["loop"]["autonomous_mode"], "epic_manual_merge")
 
+    def test_update_blocks_manifest_path_traversal_and_non_core_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            outside_secret = tmp_path / "outside_secret.txt"
+            outside_secret.write_text("do not delete\n", encoding="utf-8")
+
+            target = tmp_path / "repo"
+            init_mod.init_project(
+                target=target,
+                name="safe-app",
+                lang="ja",
+                base_branch="main",
+                autonomous_mode="epic_manual_merge",
+            )
+            project_rules = target / ".agents" / "rules" / "project_rules.md"
+            cldd_yml = target / "cldd.yml"
+
+            # Tamper with manifest.json to inject unsafe/non-Core entries
+            manifest_path = target / ".cldd" / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["managed_files"]["../outside_secret.txt"] = {
+                "sha256": init_mod._sha256_file(outside_secret),
+                "source": "fake",
+            }
+            manifest["managed_files"]["cldd.yml"] = {
+                "sha256": init_mod._sha256_file(cldd_yml),
+                "source": "fake",
+            }
+            manifest["managed_files"][".agents/rules/project_rules.md"] = {
+                "sha256": init_mod._sha256_file(project_rules),
+                "source": "fake",
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            # Even with --force, unsafe / non-Core paths MUST NOT be deleted
+            report = init_mod.update_project(target=target, force=True)
+            self.assertTrue(outside_secret.is_file())
+            self.assertTrue(cldd_yml.is_file())
+            self.assertTrue(project_rules.is_file())
+            self.assertIn("../outside_secret.txt", report.skipped)
+            self.assertIn("cldd.yml", report.skipped)
+            self.assertIn(".agents/rules/project_rules.md", report.skipped)
+            self.assertTrue(any("Unsafe or non-Core" in w for w in report.warnings))
+
+    def test_update_rejects_non_dict_manifest_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "bad_manifest"
+            (target / ".cldd").mkdir(parents=True)
+            (target / ".cldd" / "manifest.json").write_text('["not", "dict"]', encoding="utf-8")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = init_mod.main(["--target", str(target), "--update"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Invalid manifest format", err_buf.getvalue())
+
+    def test_reinit_preserves_installed_at_and_skipped_core_manifest_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "reinit_repo"
+            init_mod.init_project(
+                target=target,
+                name="app",
+                lang="ja",
+                base_branch="main",
+                autonomous_mode="epic_manual_merge",
+            )
+            manifest_path = target / ".cldd" / "manifest.json"
+            first_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            first_manifest["installed_at"] = "2020-01-01T00:00:00Z"
+            manifest_path.write_text(json.dumps(first_manifest), encoding="utf-8")
+
+            # Locally tweak a Core file and re-run init without --force
+            core_file = target / ".cldd" / "tools" / "cldd_config.py"
+            core_file.write_text("# tweaked\n", encoding="utf-8")
+
+            report = init_mod.init_project(
+                target=target,
+                name="app",
+                lang="ja",
+                base_branch="main",
+                autonomous_mode="epic_manual_merge",
+                force=False,
+            )
+            self.assertIn(".cldd/tools/cldd_config.py", report.skipped)
+            second_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(second_manifest["installed_at"], "2020-01-01T00:00:00Z")
+            self.assertIn(".cldd/tools/cldd_config.py", second_manifest["managed_files"])
+
+    def test_rejects_whitespace_only_name_or_base_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "ws_test"
+            for bad_args in (
+                ["--target", str(target), "--name", "   ", "--non-interactive"],
+                ["--target", str(target), "--base-branch", "  ", "--non-interactive"],
+            ):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = init_mod.main(bad_args)
+                self.assertEqual(rc, 1)
+                self.assertIn("non-empty string", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

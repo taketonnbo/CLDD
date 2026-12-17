@@ -90,6 +90,36 @@ gates:
         with self.assertRaises(ClddConfigError):
             parse_yaml_fallback('spec:\n  canon_subdirs: ["a", "b"\n')
 
+    def test_parses_list_mapping_same_indent_sequence_and_quoted_first_key(self) -> None:
+        sample = """gates:
+  custom:
+    - when_changed:
+      - "*.py"
+      - "docs/**"
+      id: "lint"
+      command: "ruff check ."
+    - "id": "quoted-key"
+      command: "echo ok"
+"""
+        parsed = parse_yaml_fallback(sample)
+        self.assertEqual(len(parsed["gates"]["custom"]), 2)
+        self.assertEqual(
+            parsed["gates"]["custom"][0]["when_changed"], ["*.py", "docs/**"]
+        )
+        self.assertEqual(parsed["gates"]["custom"][0]["id"], "lint")
+        self.assertEqual(parsed["gates"]["custom"][1]["id"], "quoted-key")
+
+    def test_rejects_trailing_tokens_after_quotes_or_flow_collections(self) -> None:
+        for invalid in (
+            "project:\n  name: 'foo' 'bar'\n",
+            'project:\n  name: "foo" "bar"\n',
+            "spec:\n  canon_subdirs: [1][2]\n",
+            'gates:\n  core: {"a": 1}{"b": 2}\n',
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ClddConfigError):
+                    parse_yaml_fallback(invalid)
+
 
 class TestClddConfigLoadingAndValidation(unittest.TestCase):
     """Tests for load_cldd_config and schema validation."""
@@ -203,9 +233,24 @@ github:
             validate_and_resolve_config({"project": {"name": "demo"}})
         self.assertIn("schema_version", str(ctx.exception))
 
-        # Unsupported schema_version
+        # Unsupported schema_version (int and float)
         with self.assertRaises(ClddConfigError):
             validate_and_resolve_config({"schema_version": 2})
+        with self.assertRaises(ClddConfigError):
+            validate_and_resolve_config({"schema_version": 1.0})
+
+        # Blank items in string lists and command lists
+        with self.assertRaises(ClddConfigError):
+            validate_and_resolve_config(
+                {"schema_version": 1, "spec": {"canon_subdirs": ["common", "   "]}}
+            )
+        with self.assertRaises(ClddConfigError):
+            validate_and_resolve_config(
+                {
+                    "schema_version": 1,
+                    "gates": {"custom": [{"id": "g1", "command": ["echo", "   "]}]},
+                }
+            )
 
         # Unknown top-level key
         with self.assertRaises(ClddConfigError) as ctx:
