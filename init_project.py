@@ -85,7 +85,7 @@ def _detect_source_commit(cldd_root: Path) -> str:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"
 
@@ -103,7 +103,7 @@ def _detect_target_default_branch(target: Path) -> str:
         branch = proc.stdout.strip()
         if proc.returncode == 0 and branch and branch != "HEAD":
             return branch
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     return "main"
 
@@ -234,10 +234,56 @@ def _update_gitignore(target: Path, report: SyncReport, *, dry_run: bool) -> Non
     gitignore_path.write_text(new_text, encoding="utf-8")
 
 
+def _is_valid_core_managed_relpath(rel_posix: str) -> bool:
+    """Return True only if rel_posix is a safe relative path inside Core-managed areas."""
+    if not isinstance(rel_posix, str) or not rel_posix:
+        return False
+    if "\\" in rel_posix or rel_posix.startswith("/") or rel_posix.endswith("/"):
+        return False
+    parts = rel_posix.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    if len(parts) >= 3 and parts[0] == ".cldd" and parts[1] == "tools":
+        return True
+    if len(parts) >= 3 and parts[0] == ".agents" and parts[1] == "skills":
+        return True
+    if (
+        len(parts) == 3
+        and parts[0] == ".agents"
+        and parts[1] == "rules"
+        and parts[2].startswith("cldd_")
+        and parts[2].endswith(".md")
+    ):
+        return True
+    return False
+
+
+def _resolve_safe_core_path(target_root: Path, rel_posix: str) -> Path | None:
+    """Resolve a Core-managed path safely inside target_root, or return None if invalid."""
+    if not _is_valid_core_managed_relpath(rel_posix):
+        return None
+    root_resolved = target_root.resolve()
+    candidate = (root_resolved / rel_posix).resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if candidate == root_resolved:
+        return None
+    return candidate
+
+
 def _cleanup_empty_parents(path: Path, stop_at: Path) -> None:
     curr = path.parent
     stop_resolved = stop_at.resolve()
-    while curr.resolve() != stop_resolved:
+    while True:
+        curr_resolved = curr.resolve()
+        if curr_resolved == stop_resolved:
+            break
+        try:
+            curr_resolved.relative_to(stop_resolved)
+        except ValueError:
+            break
         try:
             curr.rmdir()
         except OSError:
@@ -257,14 +303,35 @@ def init_project(
     cldd_root: Path | None = None,
 ) -> SyncReport:
     """Initialize a target repository with CLDD Core and project templates."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Project name must be a non-empty string.")
+    if not isinstance(base_branch, str) or not base_branch.strip():
+        raise ValueError("Default base branch must be a non-empty string.")
     if lang not in SUPPORTED_LANGUAGES:
         raise ValueError(f"Unsupported language: {lang!r}")
     if autonomous_mode not in SUPPORTED_AUTONOMOUS_MODES:
         raise ValueError(f"Unsupported autonomous_mode: {autonomous_mode!r}")
 
+    name = name.strip()
+    base_branch = base_branch.strip()
+
     source_root = (cldd_root or CLDD_REPO_ROOT).resolve()
     target_root = target.resolve()
     report = SyncReport(mode="init", target=str(target_root), dry_run=dry_run)
+
+    # Load existing manifest if present to preserve installed_at and skipped Core entries
+    manifest_path = target_root / MANIFEST_REL_PATH
+    prev_manifest: dict[str, Any] = {}
+    prev_managed: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded_prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_prev, dict):
+                prev_manifest = loaded_prev
+                if isinstance(loaded_prev.get("managed_files"), dict):
+                    prev_managed = loaded_prev["managed_files"]
+        except (OSError, json.JSONDecodeError):
+            pass
 
     if not dry_run:
         target_root.mkdir(parents=True, exist_ok=True)
@@ -293,6 +360,12 @@ def init_project(
                 report.warnings.append(
                     f"Existing Core file preserved (use --force to overwrite): {rel_posix}"
                 )
+                prev_entry = prev_managed.get(rel_posix)
+                if isinstance(prev_entry, dict) and isinstance(prev_entry.get("sha256"), str):
+                    managed_manifest[rel_posix] = {
+                        "sha256": prev_entry["sha256"],
+                        "source": str(prev_entry.get("source", src_rel)),
+                    }
         else:
             _write_bytes(dst_path, src_bytes, dry_run=dry_run)
             report.created.append(rel_posix)
@@ -357,15 +430,17 @@ def init_project(
 
     # 4. Write .cldd/manifest.json
     now = _utc_now_iso()
+    installed_at = prev_manifest.get("installed_at")
+    if not isinstance(installed_at, str) or not installed_at:
+        installed_at = now
     manifest_data = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "cldd_version": CLDD_VERSION,
         "source_commit": _detect_source_commit(source_root),
-        "installed_at": now,
+        "installed_at": installed_at,
         "updated_at": now,
         "managed_files": managed_manifest,
     }
-    manifest_path = target_root / MANIFEST_REL_PATH
     manifest_bytes = (json.dumps(manifest_data, ensure_ascii=False, indent=2) + "\n").encode(
         "utf-8"
     )
@@ -401,9 +476,15 @@ def update_project(
         )
 
     try:
-        old_manifest: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+        old_manifest_raw: Any = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Failed to read manifest {manifest_path}: {exc}") from exc
+
+    if not isinstance(old_manifest_raw, dict):
+        raise ValueError(
+            f"Invalid manifest format in {manifest_path}: expected JSON object."
+        )
+    old_manifest: dict[str, Any] = old_manifest_raw
 
     old_managed: dict[str, Any] = old_manifest.get("managed_files", {})
     if not isinstance(old_managed, dict):
@@ -451,7 +532,14 @@ def update_project(
 
     # 2. Clean up obsolete Core files removed upstream
     for old_rel in sorted(set(old_managed.keys()) - set(core_files.keys())):
-        dst_path = target_root / old_rel
+        dst_path = _resolve_safe_core_path(target_root, old_rel)
+        if dst_path is None:
+            report.skipped.append(old_rel)
+            report.warnings.append(
+                f"Unsafe or non-Core manifest path ignored during cleanup: {old_rel}"
+            )
+            continue
+
         prev_entry = old_managed.get(old_rel)
         prev_hash = prev_entry.get("sha256") if isinstance(prev_entry, dict) else None
 
@@ -615,13 +703,17 @@ def main(
         default_mode = "epic_manual_merge"
 
         if args.non_interactive:
-            project_name = args.name or default_name
+            project_name = args.name if args.name is not None else default_name
             lang = args.lang or default_lang
-            base_branch = args.base_branch or default_branch
+            base_branch = (
+                args.base_branch if args.base_branch is not None else default_branch
+            )
             autonomous_mode = args.autonomous_mode or default_mode
         else:
-            project_name = args.name or _prompt_with_default(
-                "Project name", default_name, input_fn=input_fn
+            project_name = (
+                args.name
+                if args.name is not None
+                else _prompt_with_default("Project name", default_name, input_fn=input_fn)
             )
             lang = args.lang or _prompt_with_default(
                 "Spec language",
@@ -629,8 +721,12 @@ def main(
                 choices=SUPPORTED_LANGUAGES,
                 input_fn=input_fn,
             )
-            base_branch = args.base_branch or _prompt_with_default(
-                "Default base branch", default_branch, input_fn=input_fn
+            base_branch = (
+                args.base_branch
+                if args.base_branch is not None
+                else _prompt_with_default(
+                    "Default base branch", default_branch, input_fn=input_fn
+                )
             )
             autonomous_mode = args.autonomous_mode or _prompt_with_default(
                 "Autonomous mode",
