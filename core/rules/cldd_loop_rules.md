@@ -1,5 +1,5 @@
 ---
-description: AI エージェントによる自律開発ループ（ループエンジニアリング）運用時の必須ガードレール（Verifier 保護・停止条件・ロールバック・コンテキスト分離・改善ループ・Epic 運用）
+description: AI エージェントによる自律開発ループ（ループエンジニアリング）運用時の必須ガードレール（Verifier 保護・停止条件・ロールバック・コンテキスト分離・改善ループ・Epic 運用・Project 運用）
 ---
 
 # ループエンジニアリング運用ルール (CLDD Loop Rules)
@@ -143,7 +143,7 @@ description: AI エージェントによる自律開発ループ（ループエ�
 - **最終 `<default_branch>` マージの制御（`loop.autonomous_mode` 準拠）**:
   - 全子 Issue が Epic 統合ブランチへマージ完了した後、統合ブランチへ最新 `origin/<default_branch>` を非破壊同期し、`python .cldd/tools/verify_loop.py --full --base "<default_branch>" --prefer-origin-base` の全ゲート合格を確認したうえで、**`<統合ブランチ> -> <default_branch>` の統合 PR を作成**します。
   - `cldd.yml` の `loop.autonomous_mode` が既定の **`"epic_manual_merge"`** である場合、**Epic 統合ブランチ → `<default_branch>` への最終マージは自動実行を一切禁止**し、必ずユーザーによる確認・承認・手動マージを待ちます。
-  - `"full_auto"` が明示設定されている場合でも、統合 PR の CI / 全必須ゲート合格と独立レビュー完了を確認したうえで最上位オーケストレーターの制御下でのみマージします。
+  - `"full_auto"` が明示設定されている場合でも、統合 PR の CI / 全必須ゲート合格と独立レビュー完了を確認したうえで最上位オーケストレーター（[run-project-loop](../skills/run-project-loop/SKILL.md) / Section 8）の制御下でのみ自動マージします。
 
 ### 7.1 進捗追跡・セッション跨ぎ再開と状態ファイルの単一書き込み原則
 
@@ -184,3 +184,49 @@ Inner Loop 単体の停止条件（Section 3）に加え、以下のいずれか
 | **連続・複数ブロック** | 連続して **2 つ以上の子 Issue**（または未解消の `blocked` が累計 2 件以上）が `blocked` となった | Outer Loop 全体を一時停止 | 各 `blocked` 子 Issue の番号・停止理由、依存する後続 Issue の影響範囲、再開・方針変更の選択肢 |
 | **統合検証失敗** | 子 Issue マージ後の Epic 統合ブランチ検証、または最終統合 PR 作成前・更新時の `origin/<default_branch>` 同期および `verify_loop.py --full` が失敗した | Outer Loop 全体を一時停止 | 失敗ゲート名、エラー抜粋、直前にマージされた PR やベース差分との関連性、ロールバック／修正方針の提案 |
 | **単一子 Issue のブロック** | 1 件の子 Issue が `blocked` となった | 依存する後続 Issue のみ保留（独立タスクは継続可否を判断） | 依存する後続 Issue の影響範囲、独立タスクの継続可否、該当 Issue の判断事項 |
+
+---
+
+## 8. Project 運用ルール（Project-level Autonomous Loop ガードレール）
+
+確定済み原典（要件定義）の完了後からプロジェクト完了までを一気通貫で構築・検証・校合する最上位ループ（**Project Loop**: [run-project-loop](../skills/run-project-loop/SKILL.md) / `.cldd/tools/project_tracker.py`）では、Section 1〜7 に加えて以下のガードレールを厳守します。
+
+### 8.1 3 階層自律ループの責務境界
+
+| 階層 | スキル / トラッカー | 責務スコープ |
+| :--- | :--- | :--- |
+| **Project Loop（最上位）** | [run-project-loop](../skills/run-project-loop/SKILL.md) / `.cldd/tools/project_tracker.py` | 原典全 3 桁要件 ID の追跡、全体ロードマップ（グリーンフィールド時 M0 含む）策定、Epic/サブ Issue 自動起票、Epic 統合 PR のマージ制御＆後始末、中間／最終校合（[collate-specs](../skills/collate-specs/SKILL.md)）、プロジェクト完了判定 |
+| **Outer Loop（Epic 単位）** | [run-epic-loop](../skills/run-epic-loop/SKILL.md) / `.cldd/tools/epic_tracker.py` | 単一 Epic 配下の複数子 Issue の依存・並列制御、Epic 統合ブランチへの直列 Merge Queue、統合検証と `<default_branch>` 向け統合 PR 作成 |
+| **Inner Loop（Issue 単位）** | [run-dev-loop](../skills/run-dev-loop/SKILL.md) / `.cldd/tools/verify_loop.py` | 専用ワークツリー上での実装・テスト・異本同期・`verify_loop.py --full`・分割コミット・PR 作成・独立レビュー収束 |
+
+- **状態ファイルの単一書き込み原則**: `<git.log_dir>/project_loop_state.json` の読み書きは Project Loop オーケストレーターの単独責務とし、下位ループ（Outer / Inner Loop ワーカー）から直接上書きしてはなりません。
+
+### 8.2 `autonomous_mode: full_auto` 時の自動マージ必須条件
+
+`cldd.yml` の `loop.autonomous_mode` が **`"full_auto"`** の場合、Project Loop は Epic 統合 PR（`epic/<Epic番号>-<説明> -> <default_branch>`）を以下の **5 条件すべてを機械確認したうえで** 自動マージできます（1 つでも未達の場合は自動マージ禁止）：
+
+1. 当該 Epic 配下の全子 Issue が Epic 統合ブランチへマージ済みであること。
+2. 統合 PR に対して独立コンテキストのレビューが完了し、未解決レビュースレッド 0 件かつ `CHANGES_REQUESTED` がないこと。
+3. 最新 `origin/<default_branch>` を非破壊同期したうえで `python .cldd/tools/verify_loop.py --full --base "<default_branch>" --prefer-origin-base` が終了コード `0` で合格していること。
+4. GitHub CI の全必須ステータスチェックが合格しており、マージコンフリクトが存在しないこと。
+5. マージ直後に [close-completed-issues](../skills/close-completed-issues/SKILL.md) および [cleanup-branches](../skills/cleanup-branches/SKILL.md) で完了済み Issue・マージ済みブランチを自動整理し、続いて独立コンテキストによる中間校合（[collate-specs](../skills/collate-specs/SKILL.md)）へ進むこと。
+
+※ `loop.autonomous_mode` が **`"epic_manual_merge"`**（既定）の場合は、上記条件を満たしても自動マージを行わず、必ずユーザー承認・手動マージを待ちます。
+
+### 8.3 原則フルオートにおける安全停止・エスカレーション基準
+
+Project Loop は通常サイクルでは確認待ちせず自律継続しますが、以下の **4 条件** のいずれかに該当した時点でのみ **直ちに安全停止** し、`<git.log_dir>/project_loop_state.json` を保存（必要時は `--mark-blocked` を記録）してユーザーへエスカレーションします：
+
+| # | 安全停止カテゴリ | 停止トリガー | 必須対応 |
+| :-: | :--- | :--- | :--- |
+| **1** | **原典（Canon）の改定・解釈確定** | 原典の矛盾・曖昧さ・仕様追加や、校合 `Extra`（未定義挙動）の原典逆輸入判断が必要になった | 確定済み原典（`spec.canon_dir`）の Read-Only を厳守し、[distill-canon](../skills/distill-canon/SKILL.md) で `spec.canon_draft_dir` へ RFC ドラフトを出力して承認を仰ぐ |
+| **2** | **破壊的・不可逆・外部課金／認証情報・重大ライセンスリスク** | 本番デプロイ、不可逆データ削除／移行、外部 API キー設定、課金リソース作成、重大なライセンス違反リスクを伴う判断が必要になった | 実行前に停止し、リスク・代替案・確認事項を提示する |
+| **3** | **回復不能な失敗・上限到達** | 同一原因の連続失敗（`loop.max_consecutive_same_failure` 回）、Epic 内の回復不能 `blocked` 2 件以上蓄積、CI／環境障害による継続不能、または安全上限サイクル到達 | 状態ファイルと安定コミットを保全し、原因仮説と復旧選択肢を報告する |
+| **4** | **Verifier 保護違反の検知** | テスト改ざん、`cldd.yml` ゲートや `.cldd/tools/` の無断緩和、確定済み原典の無断改変を検知した | 即時停止し、違反箇所とロールバック状況を報告する |
+
+### 8.4 プロジェクト完了条件
+
+Project Loop は以下のすべてを機械確認した時点でのみプロジェクト完了と判定し、最終全量校合レポートを出力します：
+
+1. `.cldd/tools/project_tracker.py --sync-github --status --json` で原典要件が 1 件以上存在し、全要件が `verified`（`Missing` / `Diverged` 0 件）、未解決 `Extra` 0 件、`blocked` 0 件、オープンな必須 Issue 0 件（`summary.project_completed == true`）。
+2. 最新の `<default_branch>` で `python .cldd/tools/check_canon_guard.py --validate` および `python .cldd/tools/verify_loop.py --full --base "<default_branch>" --prefer-origin-base` が終了コード `0` で合格し、GitHub CI 全チェックが合格していること。
