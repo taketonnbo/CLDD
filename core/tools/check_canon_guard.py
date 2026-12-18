@@ -5,7 +5,9 @@
 Enforces Canon (To-Be / Read-Only) immutability and structural integrity in CLDD:
   1. Unauthorized edit detection (default):
      - Checks committed (base..HEAD) and working-tree changes for edits under
-       `spec.canon_dir` (from cldd.yml), exiting 1 unless `--allow-canon-edit` is set.
+       `spec.canon_dir` (from cldd.yml), exiting 1 unless `--allow-canon-edit`
+       is explicitly paired with human-only confirmation (`CLDD_HUMAN_CANON_APPROVAL=1`
+       and non-empty `--approval-reason`).
      - Edits under `spec.canon_draft_dir` or variant directories are not blocked.
   2. Structural & requirement ID integrity validation (`--validate`):
      - Requirement ID format (`spec.requirement_id_pattern`) and cross-file uniqueness
@@ -653,10 +655,10 @@ def run_check(
             mode=mode,
             error_message=str(exc),
             allow_canon_edit=allow_canon_edit,
-            approval_reason=normalized_reason,
+            approval_reason="",
             committed_only=committed_only,
-            diff_executed=run_diff_check,
-            validate_executed=run_validate,
+            diff_executed=False,
+            validate_executed=False,
             summary=f"cldd.yml の読み込みに失敗しました: {exc}",
         )
 
@@ -837,7 +839,15 @@ def run_check(
     prefix = "原典保護・整合検証合格" if passed else "原典保護・整合検証に失敗しました"
     summary = f"{prefix} ({' / '.join(summary_parts)})。"
 
-    strict_guard_enforced = bool(run_diff_check and not allow_canon_edit)
+    strict_guard_enforced = bool(
+        run_diff_check
+        and not allow_canon_edit
+        and not committed_only
+        and explicit_files is None
+        and canon_dir_override is None
+        and canon_subdirs_override is None
+        and id_pattern_override is None
+    )
 
     return _build_report(
         passed=passed,
