@@ -270,7 +270,11 @@ gates:
 ### 5.1 実行順序とゲート種別
 
 1. **内蔵コアゲート (`gates.core`)**:
-   - `canon-guard`（`check_canon_guard.py`）: 原典ディレクトリの無断改変検知。`--full` または原典ファイル変更時は `--validate` を併用。Verifier 保護のため、`gates.core.canon_guard.options` へのバイパスオプション（`--allow-canon-edit`, `--approval-reason`, `--canon-dir`, `--files`, `--committed-only` 等）の指定は即座に `FAILED` として拒否され、サブプロセス環境から `CLDD_HUMAN_CANON_APPROVAL` も自動除去される。また、構造化 JSON レポートのトップレベル `canon_guard_evidence` に厳格実行証跡（`executed`, `strict_mode`, `allow_canon_edit`, `diff_executed`, `validate_executed`, `changed_canon_count`, `unauthorized_canon_edit`, `passed`）を出力する。
+   - `canon-guard`（`check_canon_guard.py`）: 原典ディレクトリの無断改変検知。`--full` または原典ファイル変更時は `--validate` を併用。Verifier 保護のため、以下を機械的に強制する：
+     - `--full` モードでは `gates.core.canon_guard.enabled: false` による無効化を禁止し、即座に `FAILED` とする。
+     - `gates.core.canon_guard.options` はホワイトリスト方式（`--validate` のみ許可）とし、`--allow-canon-edit`・`--base`・`--config`・`--repo-root`・`--canon-dir`・`--files`・`--committed-only` 等の未許可オプション指定は即座に `FAILED` として拒否する。
+     - サブプロセス環境から `CLDD_HUMAN_CANON_APPROVAL` を大文字・小文字非区別で自動除去し、返却 JSON の `strict_guard_enforced`・`resolved_base_commit`・`canon_dir` を二重照合する。
+     - 構造化 JSON レポートのトップレベル `canon_guard_evidence` に厳格実行証跡（`executed`, `strict_mode`, `allow_canon_edit`, `diff_executed`, `validate_executed`, `changed_canon_count`, `unauthorized_canon_edit`, `passed`）を出力する。
    - `spec-sync`（`check_spec_sync.py --strict`）: `spec_map.json` による主要仕様書同期チェック。`--full` または `spec.link_check_targets` 配下の変更時は `--validate`（`spec_map.json`・任意 `toc.yml`・Markdown 相対リンク検証）を併用。
    - `commit-messages`（`check_commit_messages.py`）: `base..HEAD` の全コミットに対する規約検証。
 2. **カスタムプラグインゲート (`gates.custom[]`)**:

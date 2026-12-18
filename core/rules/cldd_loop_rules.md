@@ -39,7 +39,7 @@ description: AI エージェントによる自律開発ループ（ループエ�
   - テストを通す目的で、仕様に反する形へプロダクションコードや既存テストの期待値を書き換えてはなりません（プロジェクト固有のテスト基準は `.agents/rules/project_rules.md` 準拠）。
 - **検証ハーネス・設定の改ざん禁止**:
   - タスクのスコープ外で `.cldd/tools/verify_loop.py`、`.cldd/tools/check_*.py`、および `cldd.yml` のゲート定義（`gates.core` / `gates.custom` の `required`・`enabled`・`timeout_sec` 等）の判定基準を緩和・無効化してはなりません。
-  - **AI エージェントによる `--allow-canon-edit` の自己判断使用・バイパス禁止**: `check_canon_guard.py --allow-canon-edit`（人間専用オプション）を自己判断で使用して `verify_loop.py --full` を代替・回避すること、および `cldd.yml` の `gates.core.canon_guard.options` へバイパス用オプション（`--allow-canon-edit`, `--canon-dir`, `--files`, `--committed-only` 等）を設定して原典保護を回避することを一切禁止します。
+  - **AI エージェントによる `--allow-canon-edit` の自己判断使用・バイパス禁止**: `check_canon_guard.py --allow-canon-edit`（人間専用オプション）を自己判断で使用して `verify_loop.py --full` を代替・回避すること、および `cldd.yml` の `gates.core.canon_guard` を無効化（`enabled: false`）したり、`options` へ未許可オプション（`--validate` 以外の `--allow-canon-edit`, `--base`, `--config`, `--repo-root`, `--canon-dir`, `--files`, `--committed-only` 等）を設定して原典保護を回避することを一切禁止します。
 - **静的解析・コンパイラ／リンタ警告の安易な抑制禁止**:
   - 根本原因を解消せず、リンタ無視コメントや警告抑制ディレクティブで警告を握りつぶしてはなりません（設計上やむを得ない場合は根拠を明記してレビュー対象とします）。
 
