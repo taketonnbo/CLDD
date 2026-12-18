@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "core" / "tools"))
@@ -121,7 +123,7 @@ spec:
             self.assertEqual(report["changed_canon_count"], 0)
             self.assertEqual(report["unique_requirement_ids"], 2)
 
-            # Editing canon file must FAIL unless --allow-canon-edit
+            # Editing canon file must FAIL unless human-approved --allow-canon-edit
             (root / "設計" / "原典" / "機能要件" / "01_auth.md").write_text(
                 "# 認証\n- [CN-AUTH-001] 改変。\n", encoding="utf-8"
             )
@@ -132,17 +134,49 @@ spec:
             report2 = json.loads(buf2.getvalue())
             self.assertFalse(report2["passed"])
             self.assertTrue(report2["unauthorized_canon_edit"])
+            self.assertTrue(report2["strict_guard_enforced"])
+            self.assertFalse(report2["canon_edit_approved"])
             self.assertEqual(report2["changed_canon_count"], 1)
+            self.assertIn("自己判断使用は禁止", report2["guidance"])
 
-            # With --allow-canon-edit it must PASS with warning
-            buf3 = io.StringIO()
-            with redirect_stdout(buf3):
-                rc3 = cg.main(["--repo-root", str(root), "--allow-canon-edit", "--validate", "--json"])
+            # Bare --allow-canon-edit (without env var and --approval-reason) MUST FAIL
+            clean_env = {k: v for k, v in os.environ.items() if k != cg.HUMAN_CANON_APPROVAL_ENV}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                buf_bare = io.StringIO()
+                with redirect_stdout(buf_bare):
+                    rc_bare = cg.main(["--repo-root", str(root), "--allow-canon-edit", "--validate", "--json"])
+                self.assertEqual(rc_bare, 1)
+                report_bare = json.loads(buf_bare.getvalue())
+                self.assertFalse(report_bare["passed"])
+                self.assertTrue(report_bare["allow_canon_edit"])
+                self.assertFalse(report_bare["canon_edit_approved"])
+                self.assertFalse(report_bare["strict_guard_enforced"])
+                self.assertIn("AI エージェント使用禁止", report_bare["error_message"])
+                self.assertIn(cg.HUMAN_CANON_APPROVAL_ENV, report_bare["error_message"])
+                self.assertIn("--approval-reason", report_bare["error_message"])
+
+            # With BOTH human approval env var and --approval-reason, it PASSES with warning and evidence
+            approved_env = dict(clean_env)
+            approved_env[cg.HUMAN_CANON_APPROVAL_ENV] = "1"
+            with mock.patch.dict(os.environ, approved_env, clear=True):
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    rc3 = cg.main([
+                        "--repo-root", str(root),
+                        "--allow-canon-edit",
+                        "--approval-reason", "人間承認済み: RFC_01_auth (#13)",
+                        "--validate",
+                        "--json",
+                    ])
             self.assertEqual(rc3, 0)
             report3 = json.loads(buf3.getvalue())
             self.assertTrue(report3["passed"])
             self.assertFalse(report3["unauthorized_canon_edit"])
+            self.assertTrue(report3["canon_edit_approved"])
+            self.assertFalse(report3["strict_guard_enforced"])
+            self.assertEqual(report3["approval_reason"], "人間承認済み: RFC_01_auth (#13)")
             self.assertEqual(len(report3["warnings"]), 1)
+            self.assertIn("人間承認済み: RFC_01_auth (#13)", report3["warnings"][0])
 
     def test_en_layout_validates_and_detects_violations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,6 +252,73 @@ spec:
             self.assertEqual(rc, 0)
             report = json.loads(buf.getvalue())
             self.assertEqual(report["resolved_base_ref"], "origin/main")
+
+    def test_allow_canon_edit_requires_both_human_env_and_nonempty_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo_guard"
+            root.mkdir()
+            self._create_en_repo(root)
+            (root / "docs" / "specs" / "canon" / "requirements" / "auth.md").write_text(
+                "# Auth\n- [CN-AUTH-001] Edited.\n", encoding="utf-8"
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k != cg.HUMAN_CANON_APPROVAL_ENV}
+
+            # 1. Reason only (env missing) -> FAIL
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    rc1 = cg.main([
+                        "--repo-root", str(root),
+                        "--allow-canon-edit",
+                        "--approval-reason", "Human reviewed PR #99",
+                        "--json",
+                    ])
+            self.assertEqual(rc1, 1)
+            rep1 = json.loads(buf1.getvalue())
+            self.assertFalse(rep1["passed"])
+            self.assertFalse(rep1["canon_edit_approved"])
+            self.assertIn(cg.HUMAN_CANON_APPROVAL_ENV, rep1["error_message"])
+            self.assertNotIn("--approval-reason", rep1["error_message"])
+
+            # 2. Env set, whitespace-only reason -> FAIL
+            env_set = dict(clean_env)
+            env_set[cg.HUMAN_CANON_APPROVAL_ENV] = "true"
+            with mock.patch.dict(os.environ, env_set, clear=True):
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = cg.main([
+                        "--repo-root", str(root),
+                        "--allow-canon-edit",
+                        "--approval-reason", "   ",
+                        "--json",
+                    ])
+            self.assertEqual(rc2, 1)
+            rep2 = json.loads(buf2.getvalue())
+            self.assertFalse(rep2["passed"])
+            self.assertFalse(rep2["canon_edit_approved"])
+            self.assertIn("--approval-reason", rep2["error_message"])
+
+            # 3. Falsey env value -> FAIL
+            env_false = dict(clean_env)
+            env_false[cg.HUMAN_CANON_APPROVAL_ENV] = "0"
+            with mock.patch.dict(os.environ, env_false, clear=True):
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    rc3 = cg.main([
+                        "--repo-root", str(root),
+                        "--allow-canon-edit",
+                        "--approval-reason", "Human reviewed PR #99",
+                        "--json",
+                    ])
+            self.assertEqual(rc3, 1)
+            self.assertFalse(json.loads(buf3.getvalue())["passed"])
+
+            # 4. Abbreviated CLI option (--allow-canon) must be rejected by allow_abbrev=False
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                cg.main(["--repo-root", str(root), "--allow-canon", "--json"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("unrecognized arguments", err_buf.getvalue())
 
 
 if __name__ == "__main__":
