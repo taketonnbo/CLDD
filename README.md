@@ -1,8 +1,22 @@
 # CLDD (Collation-Driven Development / 校合駆動開発)
 
+[![CI](https://github.com/taketonnbo/CLDD/actions/workflows/ci.yml/badge.svg)](https://github.com/taketonnbo/CLDD/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
+
 **CLDD（Collation-Driven Development / 校合駆動開発）** は、AI エージェントとの協働開発において **人間の認知負荷を減らしつつ仕様品質と自律開発ループの再現性を担保する** ための、技術スタック非依存・OS 非依存の開発基盤フレームワークです。
 
 > **核心原則**: 「仕様書とソースコードの直接比較」ではなく、人間が確定する **原典（Canon / To-Be / Read-Only）** とエージェントが実コードと自動同期する **異本（Variant / As-Is）** の **校合（Collation）** によって、機能追加・不具合検出・逆輸入（Vibe-to-Canon）を駆動します。
+
+---
+
+## ドキュメント / Wiki
+
+- **[GitHub Wiki（Home）](https://github.com/taketonnbo/CLDD/wiki)**
+  - [CLDD の概要・思想](https://github.com/taketonnbo/CLDD/wiki/CLDD-Overview): 3 層構造、3 桁要件 ID、4 分類校合、3 階層自律開発ループの解説
+  - [クイックガイド（導入・運用）](https://github.com/taketonnbo/CLDD/wiki/Quick-Guide): 導入手順、`Autonomous mode` の違い、`cldd.yml` 設定例、CLI チートシート
+  - [ルール・スキル・ツール一覧](https://github.com/taketonnbo/CLDD/wiki/Rules-and-Skills): 全 6 ルール・全 16 スキル・全 9 ツールのリファレンス
+- **[`cldd.yml` 設定仕様書](docs/cldd_yml_spec.md)**: 全設定キー・日英既定値比較表・技術スタック別 `gates.custom` 例・Verifier 実行仕様
 
 ---
 
@@ -10,8 +24,28 @@
 
 - **3 層構造と権限分離**: 確定済み原典（Read-Only）を機械保護しつつ、異本（基本設計・詳細設計）を実コードの写し鏡として自動同期。
 - **日英バイリンガル仕様書構成 (`cldd.yml` 駆動)**: 日本語構成（`設計/原典/`・`設計/基本設計/`・`設計/詳細設計/`）および英語構成（`docs/specs/canon/`・`docs/specs/basic_design/`・`docs/specs/detailed_design/`）を単一設定ファイル `cldd.yml` で切替可能（詳細: [docs/cldd_yml_spec.md](docs/cldd_yml_spec.md)）。
-- **技術スタック・OS 非依存**: Python 3.9+ 標準ライブラリのみで動作（`PyYAML` 任意）。ビルド・テスト・Lint は `cldd.yml` の `gates.custom` へプラグイン登録可能。
+- **技術スタック・OS 非依存**: Python 3.9+ 標準ライブラリのみで動作（`PyYAML` 任意）。Java / JavaScript / TypeScript / Python / Go / .NET 等、CLI 実行可能な任意のビルド・テスト・Lint を `cldd.yml` の `gates.custom` へプラグイン登録可能。
 - **Core / プロジェクト固有の安全な分離更新**: `init_project.py --update` と `.cldd/manifest.json` により、プロジェクト固有ファイル（`cldd.yml`, `AGENTS.md`, `.agents/rules/project_rules.md`, 仕様書群）を上書きせず Core のみ安全にアップデート可能。
+
+---
+
+## 前提環境 (Prerequisites)
+
+- **Python**: `3.9` 以上（標準ライブラリのみで動作。`PyYAML` が導入されている場合は自動で優先利用）
+- **Git**: `2.20` 以上（`git worktree` 対応）
+- **GitHub CLI (`gh`)**: Issue / PR / Sub-issues / レビュー連携に使用（認証済み: `gh auth status`）
+- **OS**: Windows / Linux / macOS クロスプラットフォーム対応
+
+---
+
+## クイックスタート（導入〜運用の最短 4 ステップ）
+
+1. **対象リポジトリへ導入（`init_project.py`）**: CLDD を導入先リポジトリの**外側**へクローンし、`init_project.py --target <導入先パス>` を実行します。
+2. **固有設定の調整（`cldd.yml` / `.agents/rules/project_rules.md`）**: `cldd.yml` の `gates.custom` にプロジェクトのビルド・Lint・テストコマンドを登録し、技術固有規約を `project_rules.md` に記載します。
+3. **確定済み原典の配置と整合検証**: `spec.canon_dir`（日本語: `設計/原典/`、英語: `docs/specs/canon/`）に原典を配置し、`python .cldd/tools/check_canon_guard.py --validate` で整合性を検証します。
+4. **自律開発ループの実行**: 規模に応じて `run-dev-loop`（単一 Issue）・`run-epic-loop`（Epic 単位）・`run-project-loop`（原典完了後の一気通貫構築）を実行します。
+
+詳細な手順・`Autonomous mode`（`epic_manual_merge` / `full_auto`）の比較は [クイックガイド（Wiki）](https://github.com/taketonnbo/CLDD/wiki/Quick-Guide) を参照してください。
 
 ---
 
@@ -19,13 +53,14 @@
 
 ```text
 CLDD/
+├── LICENSE                     # MIT License
 ├── init_project.py             # 対象リポジトリへの導入・Core 同期 CLI
 ├── docs/
 │   └── cldd_yml_spec.md        # cldd.yml 設定スキーマ仕様書
 ├── core/
 │   ├── rules/                  # CLDD 共通運用ルール（全 6 ファイル → .agents/rules/）
 │   ├── skills/                 # CLDD・開発ループ共通スキル（全 16 スキル → .agents/skills/）
-│   ├── tools/                  # 汎用設定ローダー・検証・ループ運用ツール（project_tracker.py 等 → .cldd/tools/）
+│   ├── tools/                  # 汎用設定ローダー・検証・ループ運用ツール（全 9 ツール → .cldd/tools/）
 │   └── templates/              # 導入先向けテンプレート（common / ja / en）
 └── tests/                      # クロスプラットフォーム単体テスト・移植性検証
 ```
@@ -61,12 +96,12 @@ python init_project.py \
   --dry-run
 ```
 
+> **Windows / Git Bash 利用時の注意**: `/path/to/your-repo` はプレースホルダーです。実際の導入先パス（例: `"C:\Users\<user>\repos\my-app"`）を指定してください。`init_project.py` はファイルコピー方式のため、導入先リポジトリに CLDD のリモート接続は残りません。
+
 導入時に生成・配置される主なファイル：
 - **Core 管理領域（`--update` 同期対象）**: `.cldd/tools/**`, `.agents/rules/cldd_*.md`, `.agents/skills/**`, `.cldd/manifest.json`
 - **プロジェクト固有領域（`--update` で上書きされない）**: `cldd.yml`, `AGENTS.md`, `.agents/rules/project_rules.md`, 仕様書スケルトン（`設計/**` または `docs/specs/**`）
 - **`.gitignore` 追記**: `.agent_worktrees/`, `.agent_logs/`（既存エントリを壊さず非破壊追記）
-
-導入後は、`cldd.yml` の `gates.custom` にプロジェクトのビルド・Lint・テストコマンドを登録し、`.agents/rules/project_rules.md` へ技術スタック固有規約を記載してください。
 
 ### 2. Core のアップデート同期（`--update`）
 
@@ -162,8 +197,28 @@ flowchart TD
 
 ---
 
-## テストの実行
+## コントリビューション・開発方針 (Contributing)
+
+バグ報告・機能提案・ドキュメント改善の Issue や Pull Request を歓迎します。本リポジトリ自身の開発においても CLDD の共通規約に従って運用しています。
+
+- **Issue / PR 規約**: [core/rules/cldd_issue_pr_rules.md](core/rules/cldd_issue_pr_rules.md)（5 セクション構成・ラベル運用）および [core/rules/cldd_branch_rules.md](core/rules/cldd_branch_rules.md)（`main` から `<Type>/<Issue番号>-<説明>` で作業ブランチ作成）
+- **コミット規約**: [core/rules/cldd_git_rules.md](core/rules/cldd_git_rules.md)（Semantic Commit・責務ごとの分割コミット）
+- **テスト・品質チェック**: PR 作成前に以下を実行し、全件合格（エラー 0・警告 0）を確認してください。
 
 ```bash
-python -m unittest discover -s tests -v
+# 全単体テスト（標準ライブラリ単独環境および移植性・リンク検証を含む）
+python -B -W default -m unittest discover -s tests -v
+
+# コミットメッセージ規約チェック
+python core/tools/check_commit_messages.py --base origin/main --strict
 ```
+
+---
+
+## ライセンス (License)
+
+本プロジェクトは **[MIT License](LICENSE)** のもとで公開されています。
+
+- 著作権表示およびライセンス全文を保持すれば、個人・商用を問わず自由に使用・複製・改変・再配布できます（無保証）。
+- `init_project.py` により導入先リポジトリへコピーされる `core/` 配下（`.cldd/tools/`, `.agents/rules/cldd_*.md`, `.agents/skills/`）およびテンプレート資産にも同様に MIT License が適用されます。
+- ランタイム・テストともに Python 標準ライブラリのみで完結しており、サードパーティパッケージの同梱はありません（任意利用の `PyYAML` は利用者の環境に存在する場合のみインポートされます）。
