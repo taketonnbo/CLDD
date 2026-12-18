@@ -320,6 +320,49 @@ spec:
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("unrecognized arguments", err_buf.getvalue())
 
+    def test_strict_guard_enforced_is_false_for_scoped_overrides_and_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo_strict"
+            root.mkdir()
+            self._create_en_repo(root)
+            (root / "docs" / "specs" / "canon" / "requirements" / "auth.md").write_text(
+                "# Auth\n- [CN-AUTH-001] Edited.\n", encoding="utf-8"
+            )
+
+            relaxed_arg_sets = (
+                ["--files", "README.md"],
+                ["--committed-only"],
+                ["--canon-dir", "docs/specs/canon_draft"],
+                ["--canon-subdirs", "common", "requirements"],
+                ["--id-pattern", "^CN-.*$"],
+            )
+            for extra_args in relaxed_arg_sets:
+                with self.subTest(extra_args=extra_args):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        cg.main(["--repo-root", str(root), *extra_args, "--json"])
+                    rep = json.loads(buf.getvalue())
+                    self.assertFalse(rep["strict_guard_enforced"])
+
+            # ClddConfigError path must report diff_executed=False, validate_executed=False, approval_reason=""
+            (root / "cldd.yml").write_text("schema_version: 999\n", encoding="utf-8")
+            buf_err = io.StringIO()
+            with redirect_stdout(buf_err):
+                rc_err = cg.main([
+                    "--repo-root", str(root),
+                    "--base", "main",
+                    "--validate",
+                    "--approval-reason", "should-not-leak",
+                    "--json",
+                ])
+            self.assertEqual(rc_err, 1)
+            rep_err = json.loads(buf_err.getvalue())
+            self.assertFalse(rep_err["passed"])
+            self.assertFalse(rep_err["diff_executed"])
+            self.assertFalse(rep_err["validate_executed"])
+            self.assertFalse(rep_err["strict_guard_enforced"])
+            self.assertEqual(rep_err["approval_reason"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
