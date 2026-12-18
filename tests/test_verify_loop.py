@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,16 @@ gates:
             self.assertEqual(by_id["commit-messages"]["status"], "PASSED")
             self.assertEqual(by_id["dummy-ok"]["status"], "PASSED")
             self.assertEqual(by_id["optional-warn"]["status"], "WARN")
+
+            ev = report["canon_guard_evidence"]
+            self.assertTrue(ev["executed"])
+            self.assertTrue(ev["strict_mode"])
+            self.assertFalse(ev["allow_canon_edit"])
+            self.assertTrue(ev["diff_executed"])
+            self.assertTrue(ev["validate_executed"])
+            self.assertEqual(ev["changed_canon_count"], 0)
+            self.assertFalse(ev["unauthorized_canon_edit"])
+            self.assertTrue(ev["passed"])
 
     def test_required_custom_gate_failure_returns_exit_1(self) -> None:
         py = sys.executable.replace("\\", "/")
@@ -474,6 +485,225 @@ gates:
             by_id = {g["id"]: g for g in rep["gates"]}
             self.assertEqual(by_id["hang-gate"]["status"], "FAILED")
             self.assertTrue(by_id["hang-gate"]["timed_out"])
+
+    def test_full_mode_blocks_direct_canon_edits_in_working_tree_and_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo_canon_block"
+            root.mkdir()
+            self._create_sample_repo(root, "")
+
+            # 1. Working-tree edit under canon_dir must be blocked even if human approval env var is set
+            canon_file = root / "docs" / "specs" / "canon" / "requirements" / "app.md"
+            canon_file.write_text("# App\n- [CN-APP-001] Modified directly.\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {vl.HUMAN_CANON_APPROVAL_ENV: "1"}):
+                buf1 = io.StringIO()
+                with redirect_stdout(buf1):
+                    rc1 = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+            self.assertEqual(rc1, 1)
+            rep1 = json.loads(buf1.getvalue())
+            self.assertFalse(rep1["overall_passed"])
+            by_id1 = {g["id"]: g for g in rep1["gates"]}
+            self.assertEqual(by_id1["canon-guard"]["status"], "FAILED")
+            ev1 = rep1["canon_guard_evidence"]
+            self.assertTrue(ev1["executed"])
+            self.assertTrue(ev1["strict_mode"])
+            self.assertFalse(ev1["allow_canon_edit"])
+            self.assertTrue(ev1["unauthorized_canon_edit"])
+            self.assertEqual(ev1["changed_canon_count"], 1)
+            self.assertFalse(ev1["passed"])
+
+            # 2. Committed edit under canon_dir must also be blocked
+            _git(root, "add", "docs/specs/canon/requirements/app.md")
+            _git(root, "commit", "-m", "docs: #13 unauthorized canon edit")
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+            self.assertEqual(rc2, 1)
+            rep2 = json.loads(buf2.getvalue())
+            self.assertFalse(rep2["overall_passed"])
+            self.assertTrue(rep2["canon_guard_evidence"]["unauthorized_canon_edit"])
+            self.assertEqual(rep2["canon_guard_evidence"]["changed_canon_count"], 1)
+
+    def test_full_mode_allows_canon_draft_rfc_and_blocks_bypass_options_in_cldd_yml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo_canon_rfc"
+            root.mkdir()
+            self._create_sample_repo(root, "")
+
+            # 1. RFC file under canon_draft_dir passes verify_loop --full with strict evidence
+            rfc_file = root / "docs" / "specs" / "canon_draft" / "RFC_app.md"
+            rfc_file.write_text("# RFC App\n- Proposed change.\n", encoding="utf-8")
+            _git(root, "add", "docs/specs/canon_draft/RFC_app.md")
+            _git(root, "commit", "-m", "docs: #13 add canon draft RFC")
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+            self.assertEqual(rc_ok, 0)
+            rep_ok = json.loads(buf_ok.getvalue())
+            self.assertTrue(rep_ok["overall_passed"])
+            self.assertTrue(rep_ok["canon_guard_evidence"]["passed"])
+            self.assertTrue(rep_ok["canon_guard_evidence"]["strict_mode"])
+
+            # 2. Allowlisted option ["--validate"] passes with strict evidence
+            (root / "cldd.yml").write_text(
+                """schema_version: 1
+project:
+  name: "verifier-sample"
+  default_branch: "main"
+spec:
+  language: "en"
+gates:
+  core:
+    canon_guard:
+      enabled: true
+      options: ["--validate"]
+    spec_sync:
+      enabled: true
+      options: []
+    commit_messages:
+      enabled: true
+      options: []
+  custom: []
+""",
+                encoding="utf-8",
+            )
+            buf_allow = io.StringIO()
+            with redirect_stdout(buf_allow):
+                rc_allow = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+            self.assertEqual(rc_allow, 0)
+            rep_allow = json.loads(buf_allow.getvalue())
+            self.assertTrue(rep_allow["overall_passed"])
+            self.assertTrue(rep_allow["canon_guard_evidence"]["strict_mode"])
+            self.assertTrue(rep_allow["canon_guard_evidence"]["passed"])
+
+            # 3. Any non-allowlisted option in cldd.yml (including --base HEAD, --config, --repo-root, etc.) MUST fail
+            for disallowed_opts in (
+                '["--allow-canon-edit"]',
+                '["--allow-canon-edit", "--approval-reason=self"]',
+                '["--base", "HEAD"]',
+                '["--base=HEAD"]',
+                '["--config", "alt.yml"]',
+                '["--repo-root", "."]',
+                '["--canon-dir=docs/specs/canon_draft"]',
+                '["--canon-subdirs", "common"]',
+                '["--id-pattern", ".*"]',
+                '["--files", "README.md"]',
+                '["--committed-only"]',
+            ):
+                with self.subTest(disallowed_opts=disallowed_opts):
+                    (root / "cldd.yml").write_text(
+                        f"""schema_version: 1
+project:
+  name: "verifier-sample"
+  default_branch: "main"
+spec:
+  language: "en"
+gates:
+  core:
+    canon_guard:
+      enabled: true
+      options: {disallowed_opts}
+    spec_sync:
+      enabled: true
+      options: []
+    commit_messages:
+      enabled: true
+      options: []
+  custom: []
+""",
+                        encoding="utf-8",
+                    )
+                    buf_bad = io.StringIO()
+                    with redirect_stdout(buf_bad):
+                        rc_bad = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+                    self.assertEqual(rc_bad, 1)
+                    rep_bad = json.loads(buf_bad.getvalue())
+                    self.assertFalse(rep_bad["overall_passed"])
+                    by_id = {g["id"]: g for g in rep_bad["gates"]}
+                    self.assertEqual(by_id["canon-guard"]["status"], "FAILED")
+                    self.assertIn("Verifier 保護違反", by_id["canon-guard"]["summary"])
+                    self.assertFalse(rep_bad["canon_guard_evidence"]["executed"])
+                    self.assertFalse(rep_bad["canon_guard_evidence"]["strict_mode"])
+                    self.assertFalse(rep_bad["canon_guard_evidence"]["passed"])
+
+    def test_full_mode_rejects_disabled_canon_guard_and_validates_evidence_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo_disabled_cg"
+            root.mkdir()
+            self._create_sample_repo(root, "")
+
+            # Even with unauthorized canon edit + canon_guard disabled, --full MUST fail
+            (root / "docs" / "specs" / "canon" / "requirements" / "app.md").write_text(
+                "# App\n- [CN-APP-001] Tampered.\n", encoding="utf-8"
+            )
+            (root / "cldd.yml").write_text(
+                """schema_version: 1
+project:
+  name: "verifier-sample"
+  default_branch: "main"
+spec:
+  language: "en"
+gates:
+  core:
+    canon_guard:
+      enabled: false
+      options: []
+    spec_sync:
+      enabled: true
+      options: []
+    commit_messages:
+      enabled: true
+      options: []
+  custom: []
+""",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+            self.assertEqual(rc, 1)
+            rep = json.loads(buf.getvalue())
+            self.assertFalse(rep["overall_passed"])
+            by_id = {g["id"]: g for g in rep["gates"]}
+            self.assertEqual(by_id["canon-guard"]["status"], "FAILED")
+            self.assertIn("Verifier 保護違反", by_id["canon-guard"]["summary"])
+            self.assertFalse(rep["canon_guard_evidence"]["executed"])
+            self.assertFalse(rep["canon_guard_evidence"]["passed"])
+
+        # Defense-in-depth: mismatched resolved_base_commit or canon_dir fails strict_mode in evidence
+        fake_gate = {
+            "id": "canon-guard",
+            "status": "PASSED",
+            "report": {
+                "allow_canon_edit": False,
+                "diff_executed": True,
+                "validate_executed": True,
+                "strict_guard_enforced": True,
+                "changed_canon_count": 0,
+                "unauthorized_canon_edit": False,
+                "resolved_base_commit": "deadbeef",
+                "canon_dir": "docs/specs/canon",
+            },
+        }
+        ev_bad_base = vl._build_canon_guard_evidence(
+            [fake_gate],
+            full_mode=True,
+            expected_base_commit="cafebabe",
+            expected_canon_dir="docs/specs/canon",
+        )
+        self.assertFalse(ev_bad_base["strict_mode"])
+        self.assertFalse(ev_bad_base["passed"])
+
+        ev_bad_dir = vl._build_canon_guard_evidence(
+            [fake_gate],
+            full_mode=True,
+            expected_base_commit="deadbeef",
+            expected_canon_dir="設計/原典",
+        )
+        self.assertFalse(ev_bad_dir["strict_mode"])
+        self.assertFalse(ev_bad_dir["passed"])
 
     def test_cross_platform_file_lock_contention_and_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
