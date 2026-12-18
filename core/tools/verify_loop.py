@@ -57,6 +57,87 @@ CORE_GATE_ALIAS_MAP: Dict[str, str] = {
     "commit_messages": "commit-messages",
 }
 
+HUMAN_CANON_APPROVAL_ENV = "CLDD_HUMAN_CANON_APPROVAL"
+FORBIDDEN_CANON_GUARD_OPTION_PREFIXES: Tuple[str, ...] = (
+    "--allow-canon",
+    "--approval-reason",
+    "--canon-dir",
+    "--files",
+    "--committed-only",
+)
+
+
+def _find_forbidden_canon_guard_options(options: Sequence[str]) -> List[str]:
+    """Detect forbidden Canon-guard bypass options configured in cldd.yml."""
+    forbidden: List[str] = []
+    for raw in options:
+        token = str(raw).strip()
+        if not token:
+            continue
+        opt_name = token.split("=", 1)[0]
+        if any(
+            opt_name == prefix or opt_name.startswith(prefix)
+            for prefix in FORBIDDEN_CANON_GUARD_OPTION_PREFIXES
+        ):
+            forbidden.append(token)
+    return forbidden
+
+
+def _build_canon_guard_evidence(
+    gate_results: Sequence[Dict[str, Any]],
+    *,
+    full_mode: bool,
+) -> Dict[str, Any]:
+    """Build structured machine-verifiable evidence for Canon Guard execution."""
+    cg_gate = next((g for g in gate_results if g.get("id") == "canon-guard"), None)
+    if cg_gate is None or cg_gate.get("status") == "SKIPPED":
+        return {
+            "executed": False,
+            "strict_mode": False,
+            "allow_canon_edit": False,
+            "diff_executed": False,
+            "validate_executed": False,
+            "changed_canon_count": 0,
+            "unauthorized_canon_edit": False,
+            "passed": False,
+        }
+
+    rep = cg_gate.get("report")
+    if not isinstance(rep, dict):
+        return {
+            "executed": True,
+            "strict_mode": False,
+            "allow_canon_edit": False,
+            "diff_executed": False,
+            "validate_executed": False,
+            "changed_canon_count": 0,
+            "unauthorized_canon_edit": False,
+            "passed": False,
+        }
+
+    allow_edit = bool(rep.get("allow_canon_edit", False))
+    diff_executed = bool(rep.get("diff_executed", False))
+    validate_executed = bool(rep.get("validate_executed", False))
+    strict_enforced = bool(rep.get("strict_guard_enforced", False))
+    changed_count = int(rep.get("changed_canon_count") or 0)
+    unauthorized = bool(rep.get("unauthorized_canon_edit", False))
+    strict_mode = (
+        diff_executed
+        and (not full_mode or validate_executed)
+        and (not allow_edit)
+        and strict_enforced
+    )
+    return {
+        "executed": True,
+        "strict_mode": strict_mode,
+        "allow_canon_edit": allow_edit,
+        "diff_executed": diff_executed,
+        "validate_executed": validate_executed,
+        "changed_canon_count": changed_count,
+        "unauthorized_canon_edit": unauthorized,
+        "passed": (cg_gate.get("status") == "PASSED") and strict_mode and (not unauthorized),
+    }
+
 
 def normalize_path(path_str: str) -> str:
     """Normalize separators to POSIX '/' and strip leading './'."""
@@ -689,7 +770,33 @@ def _run_core_gate(
     if config_path:
         cmd.extend(["--config", str(config_path)])
 
+    sub_env: Optional[Dict[str, str]] = None
     if gate_id == "canon-guard":
+        forbidden_opts = _find_forbidden_canon_guard_options(extra_options)
+        if forbidden_opts:
+            return {
+                "id": gate_id,
+                "name": gate_name,
+                "kind": "core",
+                "required": True,
+                "status": "FAILED",
+                "exit_code": 1,
+                "timed_out": False,
+                "duration_seconds": 0.0,
+                "warning_count": 0,
+                "error_count": len(forbidden_opts),
+                "summary": (
+                    "Verifier 保護違反: gates.core.canon_guard.options に禁止オプション "
+                    f"({', '.join(forbidden_opts)}) が設定されています。"
+                ),
+                "details": [
+                    "verify_loop.py から --allow-canon-edit 等で原典保護ガードを回避・緩和することは禁止されています。",
+                    "cldd.yml の gates.core.canon_guard.options からバイパスオプションを削除してください。",
+                ],
+                "report": None,
+            }
+        # Strip human-only override env var so verify_loop always enforces strict Canon protection
+        sub_env = {k: v for k, v in os.environ.items() if k != HUMAN_CANON_APPROVAL_ENV}
         cmd.extend(["--base", base_commit])
         canon_changed = any(is_under_dir(f, spec_cfg["canon_dir"]) for f in changed_files)
         if full_mode or canon_changed:
@@ -707,7 +814,7 @@ def _run_core_gate(
 
     cmd.extend(extra_options)
 
-    exec_res = run_process_with_timeout(cmd, cwd=repo_root, timeout_sec=120)
+    exec_res = run_process_with_timeout(cmd, cwd=repo_root, timeout_sec=120, env=sub_env)
     parsed = _parse_json_safe(exec_res["stdout"])
 
     if exec_res["start_failed"]:
@@ -762,6 +869,22 @@ def _run_core_gate(
                     details.append(f"[{item.get('status', 'M')}] {item.get('path', '')}")
             for err in parsed.get("validation_errors") or []:
                 details.append(f"[{err.get('rule_id', '')}] {err.get('file', '')}:{err.get('line', 0)} {err.get('message', '')}")
+            # Defense-in-depth: fail if strict Read-Only Canon Guard was bypassed or not fully enforced
+            strict_ok = (
+                bool(parsed.get("diff_executed", False))
+                and (not full_mode or bool(parsed.get("validate_executed", False)))
+                and (not bool(parsed.get("allow_canon_edit", False)))
+                and bool(parsed.get("strict_guard_enforced", False))
+            )
+            if passed and not strict_ok:
+                passed = False
+                error_count = max(error_count, 1)
+                violation = (
+                    "Verifier 保護違反: canon-guard が厳格 Read-Only モードで実行されていません "
+                    "(allow_canon_edit または diff/validate 未実行)。"
+                )
+                details.insert(0, violation)
+                summary = violation
         elif gate_id == "spec-sync":
             if parsed.get("error_message"):
                 details.append(parsed["error_message"])
@@ -812,6 +935,14 @@ def _run_core_gate(
                     f"コミットメッセージ検証{'合格' if passed else '失敗'} "
                     f"(対象: {parsed.get('checked_count', 0)}件, エラー: {error_count}件, 警告: {warning_count}件)"
                 )
+    elif gate_id == "canon-guard" and passed:
+        passed = False
+        error_count = 1
+        violation = (
+            "Verifier 保護違反: canon-guard から厳格検証の JSON レポートを取得できませんでした。"
+        )
+        details = [violation, *_tail_lines(exec_res["stderr"] + "\n" + exec_res["stdout"])]
+        summary = violation
     elif not passed:
         details = _tail_lines(exec_res["stderr"] + "\n" + exec_res["stdout"])
 
@@ -1080,6 +1211,7 @@ def run_verify_loop(
             "changed_files_count": 0,
             "total_duration_seconds": round(time.monotonic() - overall_start, 2),
             "error_message": msg,
+            "canon_guard_evidence": _build_canon_guard_evidence([], full_mode=full_mode),
             "gates": [],
         }
 
@@ -1245,6 +1377,9 @@ def run_verify_loop(
                 overall_passed = False
 
         total_duration = round(time.monotonic() - overall_start, 2)
+        canon_guard_evidence = _build_canon_guard_evidence(
+            gate_results, full_mode=full_mode
+        )
         return {
             "timestamp": timestamp,
             "overall_passed": overall_passed,
@@ -1264,6 +1399,7 @@ def run_verify_loop(
             "changed_files_count": len(changed_files),
             "total_duration_seconds": total_duration,
             "error_message": "",
+            "canon_guard_evidence": canon_guard_evidence,
             "gates": gate_results,
         }
     finally:
@@ -1295,6 +1431,19 @@ def format_text_report(report: Dict[str, Any]) -> str:
         )
     if report.get("lock_used") and report.get("lock_wait_seconds", 0) > 0:
         lines.append(f"  ロック待機: {report['lock_wait_seconds']}秒")
+
+    cg_ev = report.get("canon_guard_evidence")
+    if isinstance(cg_ev, dict):
+        if cg_ev.get("executed"):
+            strict_label = "STRICT" if cg_ev.get("strict_mode") else "NON-STRICT"
+            lines.append(
+                f"  原典保護証跡: {strict_label} "
+                f"(allow_canon_edit={str(bool(cg_ev.get('allow_canon_edit'))).lower()}, "
+                f"原典変更={cg_ev.get('changed_canon_count', 0)}件, "
+                f"無断改変={str(bool(cg_ev.get('unauthorized_canon_edit'))).lower()})"
+            )
+        else:
+            lines.append("  原典保護証跡: NOT_EXECUTED")
 
     for g in report.get("gates") or []:
         lines.append(
