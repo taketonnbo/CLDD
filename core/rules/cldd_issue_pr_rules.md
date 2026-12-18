@@ -125,7 +125,7 @@ PR 作成前に必ず以下を検証します（詳細なチェック手順・�
    python .cldd/tools/verify_loop.py --full --base "<BaseBranch>" --prefer-origin-base
    git log "origin/<BaseBranch>..HEAD" --stat
    ```
-   - コアゲート（`canon_guard`, `spec_sync`, `commit_messages`）および `cldd.yml` の `gates.custom`（必須ゲートすべて）が終了コード `0` で合格していること。
+   - コアゲート（`canon_guard`, `spec_sync`, `commit_messages`）および `cldd.yml` の `gates.custom`（必須ゲートすべて）が終了コード `0` で合格していること（原典改定 Issue であっても未承認段階は `spec.canon_draft_dir` の RFC のみに限定し、`check_canon_guard.py --allow-canon-edit` の自己判断使用で `verify_loop.py --full` を代替しないこと）。
 2. **Git・コミット粒度**: 複数レイヤー・複数責務を 1 コミットへ集約せず（目安 500 行超の巨大単一コミット禁止）、意味のある単位で分割コミットしていること。不要ファイル・ビルド成果物・一時ファイルが混入していないこと。
 3. **アーキテクチャ・ライフサイクル・境界設計**: `.agents/rules/project_rules.md` のレイヤー境界・依存方向・リソース解放・エラーハンドリング方針への準拠。
 4. **コーディング規約・静的解析・テスト品質**: 警告 0、Null/型安全、エッジケース・境界値の回帰テスト網羅。

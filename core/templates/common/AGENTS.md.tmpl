@@ -20,7 +20,8 @@
 - **作業ツリー運用**: `{{DEFAULT_BRANCH}}` での直接開発は禁止。`.cldd/tools/worktree_manager.py` で `.agent_worktrees/` 配下に専用ワークツリーを作成して作業する。
 - **Verifier・原典保護**:
   - テスト改ざん・警告の安易な抑制・`cldd.yml` ゲートや `.cldd/tools/` の無断緩和を禁止する。
-  - 確定済み原典（`{{CANON_DIR}}`）は **Read-Only** とし、AI エージェントによる直接編集を禁止する（改定提案は `{{CANON_DRAFT_DIR}}` へ RFC として出力する）。
+  - 確定済み原典（`{{CANON_DIR}}`）は **Read-Only** とし、AI エージェントによる直接編集を禁止する。原典追加・改定 Issue に着手して PR を作成する場合でも、具体文案に対する人間の明示的承認がない限り `{{CANON_DIR}}` を直接編集せず `{{CANON_DRAFT_DIR}}` へ RFC のみを作成して `verify_loop.py --full` を通すこと。
+  - **AI エージェントが自己判断で `.cldd/tools/check_canon_guard.py --allow-canon-edit` を使用すること、および単独実行で `verify_loop.py --full` を代替・回避することを禁止する。**
 
 ## 3. 参照マップ（Single Source of Truth）
 

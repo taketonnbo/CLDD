@@ -270,7 +270,7 @@ gates:
 ### 5.1 実行順序とゲート種別
 
 1. **内蔵コアゲート (`gates.core`)**:
-   - `canon-guard`（`check_canon_guard.py`）: 原典ディレクトリの無断改変検知。`--full` または原典ファイル変更時は `--validate` を併用。
+   - `canon-guard`（`check_canon_guard.py`）: 原典ディレクトリの無断改変検知。`--full` または原典ファイル変更時は `--validate` を併用。Verifier 保護のため、`gates.core.canon_guard.options` へのバイパスオプション（`--allow-canon-edit`, `--approval-reason`, `--canon-dir`, `--files`, `--committed-only` 等）の指定は即座に `FAILED` として拒否され、サブプロセス環境から `CLDD_HUMAN_CANON_APPROVAL` も自動除去される。また、構造化 JSON レポートのトップレベル `canon_guard_evidence` に厳格実行証跡（`executed`, `strict_mode`, `allow_canon_edit`, `diff_executed`, `validate_executed`, `changed_canon_count`, `unauthorized_canon_edit`, `passed`）を出力する。
    - `spec-sync`（`check_spec_sync.py --strict`）: `spec_map.json` による主要仕様書同期チェック。`--full` または `spec.link_check_targets` 配下の変更時は `--validate`（`spec_map.json`・任意 `toc.yml`・Markdown 相対リンク検証）を併用。
    - `commit-messages`（`check_commit_messages.py`）: `base..HEAD` の全コミットに対する規約検証。
 2. **カスタムプラグインゲート (`gates.custom[]`)**:
