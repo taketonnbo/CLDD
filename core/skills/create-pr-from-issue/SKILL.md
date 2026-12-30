@@ -66,7 +66,7 @@ description: Issue の内容を読み取り、実装・統合検証（.cldd/tool
 - 作業ブランチをリモートへ Push します（`git push -u origin <ブランチ名>`）。
 - GitHub CLI（`gh pr create --base "<BaseBranch>" ...`）で PR を作成します（通常 Issue は `--base "<default_branch>"`、Epic 子 Issue は `--base "epic/<Epic番号>-<説明>"`）。
 - **PR タイトル**: 半角角括弧 `[]` の種別プレフィックスを先頭に付与します（例: `[機能追加] 検索フィルタ機能を追加する (#43)`）。
-- **PR 本文**: [cldd_issue_pr_rules.md](../../rules/cldd_issue_pr_rules.md) Section 2.2・Section 3 に従い、先頭に `Closes #<Issue番号>`、概要、対応内容、統合検証結果、仕様書同期結果、プロジェクト固有確認事項、スコープ差分を UTF-8 一時ファイルへ書き出して `--body-file` 経由で作成し、一時ファイルを確実に削除します。
+- **PR 本文**: [cldd_issue_pr_rules.md](../../rules/cldd_issue_pr_rules.md) Section 2.2・Section 3 に従い、先頭に `Closes #<Issue番号>`（1 行 1 件。Issue をクローズしない例外 PR は `No-Issue: <理由>`）、概要、対応内容、統合検証結果、仕様書同期結果、プロジェクト固有確認事項、スコープ差分を UTF-8 一時ファイルへ書き出し、`python .cldd/tools/check_pr_closes.py --file <UTF-8一時ファイル>` で PASS を確認したうえで `--body-file` 経由で作成し、一時ファイルを確実に削除します。
 
 ---
 

@@ -15,7 +15,7 @@
 - **[GitHub Wiki（Home）](https://github.com/taketonnbo/CLDD/wiki)**
   - [CLDD の概要・思想](https://github.com/taketonnbo/CLDD/wiki/CLDD-Overview): 3 層構造、3 桁要件 ID、4 分類校合、3 階層自律開発ループの解説
   - [クイックガイド（導入・運用）](https://github.com/taketonnbo/CLDD/wiki/Quick-Guide): 導入手順、`Autonomous mode` の違い、`cldd.yml` 設定例、CLI チートシート
-  - [ルール・スキル・ツール一覧](https://github.com/taketonnbo/CLDD/wiki/Rules-and-Skills): 全 6 ルール・全 16 スキル・全 9 ツールのリファレンス
+  - [ルール・スキル・ツール一覧](https://github.com/taketonnbo/CLDD/wiki/Rules-and-Skills): 全 6 ルール・全 16 スキル・全 10 ツールのリファレンス
 - **[`cldd.yml` 設定仕様書](docs/cldd_yml_spec.md)**: 全設定キー・日英既定値比較表・技術スタック別 `gates.custom` 例・Verifier 実行仕様
 
 ---
@@ -60,7 +60,7 @@ CLDD/
 ├── core/
 │   ├── rules/                  # CLDD 共通運用ルール（全 6 ファイル → .agents/rules/）
 │   ├── skills/                 # CLDD・開発ループ共通スキル（全 16 スキル → .agents/skills/）
-│   ├── tools/                  # 汎用設定ローダー・検証・ループ運用ツール（全 9 ツール → .cldd/tools/）
+│   ├── tools/                  # 汎用設定ローダー・検証・ループ運用ツール（全 10 ツール → .cldd/tools/）
 │   └── templates/              # 導入先向けテンプレート（common / ja / en）
 └── tests/                      # クロスプラットフォーム単体テスト・移植性検証
 ```
@@ -193,6 +193,7 @@ flowchart TD
 | [check_canon_guard.py](core/tools/check_canon_guard.py) | 確定済み原典の無断改変ブロックおよび要件 ID 書式・重複・逆向きリンク・階層整合検証 |
 | [check_spec_sync.py](core/tools/check_spec_sync.py) | 実コード変更に対する異本仕様書同期・`spec_map.json` 実在性・相対リンク検証 |
 | [check_commit_messages.py](core/tools/check_commit_messages.py) | Semantic Commit Message 規約検証 |
+| [check_pr_closes.py](core/tools/check_pr_closes.py) | PR 本文の `Closes #<Issue番号>` / `No-Issue: <理由>` 規約検証 |
 | [cldd_config.py](core/tools/cldd_config.py) | `cldd.yml` スキーマ検証・デフォルト解決・標準ライブラリ完結 YAML ローダー |
 
 ---
