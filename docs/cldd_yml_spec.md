@@ -261,6 +261,50 @@ gates:
       required: true
 ```
 
+### 4.5 ラチェット方式ベースラインパターン（既存リポジトリ段階導入向け）
+
+既存のコードベースへ CLDD を後付け導入する際、アーキテクチャ境界チェック・API/仕様対応チェック・ライセンス同期チェック等のカスタムゲートでは、既存違反が 0 件になるまでゲートを有効化できないジレンマが生じます。この場合は **ラチェット方式ベースライン**（既存分のみ許容し、新規追加・悪化をブロックして段階的に 0 件へ引き締める方式）を採用します。
+
+#### 運用原則
+
+- **既存分許容・悪化ブロック**: ベースライン JSON に記録された `(file, rule_id)` ごとの `count` および `total_violations` を上限とし、新規エントリまたは件数増加を終了コード `1` でブロックします。
+- **段階的縮小（無断水増し禁止）**: 既存違反が解消された場合のみベースラインを縮小します。上限の引き上げ・新規許容追加は人間の明示合意がない限り禁止です（`cldd_loop_rules.md` Section 2 準拠）。
+- **推奨 CLI オプション**:
+  - 通常実行（引数なし）: ベースライン比較で新規・増加違反のみ失敗させる（`gates.custom` から常時実行）。
+  - `--strict-all`: ベースラインを無視し、既存分を含む全違反が 0 件でなければ失敗させる（定期監査・完了判定向け）。
+  - `--update-baseline`: 現在の検出結果でベースライン JSON を再生成する（縮小時の利用を基本とし、悪化方向の更新は拒否または明示確認を必須とする）。
+
+#### 最小ベースライン JSON スキーマ例
+
+```json
+{
+  "schema_version": "1.0",
+  "description": "既存違反ベースライン（ラチェット管理用）。新規・増加違反をブロックし、是正に合わせて段階的に縮小する。",
+  "total_violations": 2,
+  "entries": [
+    {
+      "file": "src/presentation/main_handler.py",
+      "rule_id": "LAYER_BOUNDARY_VIOLATION",
+      "count": 2
+    }
+  ]
+}
+```
+
+#### `gates.custom` 登録例
+
+```yaml
+gates:
+  custom:
+    - id: "architecture-check"
+      name: "Architecture Boundary Check (Ratchet)"
+      command: ["python", "tools/check_architecture.py", "--baseline", "tools/architecture_baseline.json"]
+      timeout_sec: 120
+      when_changed: ["src/**", "tools/architecture_baseline.json"]
+      skip_in_fast: false
+      required: true
+```
+
 ---
 
 ## 5. 汎用 Verifier（`verify_loop.py`）実行仕様
