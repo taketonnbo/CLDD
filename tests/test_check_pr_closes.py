@@ -126,6 +126,30 @@ class TestCheckPrCloses(unittest.TestCase):
         self.assertEqual(res_comment["status"], "PASS")
         self.assertEqual(res_comment["issues"], [55])
 
+        res_inline = check_pr_closes.validate_pr_body(
+            "説明: `<!--` はコメント開始です。\nCloses #61\n"
+        )
+        self.assertEqual(res_inline["status"], "PASS")
+        self.assertEqual(res_inline["issues"], [61])
+
+        res_indented = check_pr_closes.validate_pr_body(
+            "    <!-- example\nCloses #62\n"
+        )
+        self.assertEqual(res_indented["status"], "PASS")
+        self.assertEqual(res_indented["issues"], [62])
+
+    def test_bom_only_fullwidth_space_and_halfwidth_katakana_edge_cases(self) -> None:
+        res_bom = check_pr_closes.validate_pr_body("\ufeff   \n")
+        self.assertEqual(res_bom["status"], "FAIL")
+        self.assertTrue(any("空です" in err for err in res_bom["errors"]))
+
+        res_fw = check_pr_closes.validate_pr_body("Closes\u3000#15\n")
+        self.assertEqual(res_fw["status"], "FAIL")
+
+        res_hw_kana = check_pr_closes.validate_pr_body("No-Issue: ｷﾝｷｭｳﾀｲｵｳ\n")
+        self.assertEqual(res_hw_kana["status"], "PASS")
+        self.assertTrue(res_hw_kana["exempt"])
+
     def test_empty_or_placeholder_no_issue_fails(self) -> None:
         for body in (
             "No-Issue:\n",
