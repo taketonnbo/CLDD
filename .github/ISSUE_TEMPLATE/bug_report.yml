@@ -9,7 +9,7 @@ body:
         ### バグ報告テンプレート（`cldd_issue_pr_rules.md` 5 セクション構成準拠）
         再現可能な不具合、エラー、または原典要件との不整合を報告するためのフォームです。
         - **ラベル運用**: `cldd.yml` の `github.labels` および `gh label list` を確認し、起票後（またはトリアージ時）に **領域ラベル**（`area:*`）を 1 つ以上付与してください。
-        - **親 Epic 紐づけ**: 関連する親 Epic がある場合は、GitHub Sub-issues で親 Epic へ紐づけてください（`.agents/rules/cldd_issue_pr_rules.md` Section 1.4 参照）。
+        - **親 Epic 紐づけ**: 関連する親 Epic がある場合は、GitHub Sub-issues で親 Epic へ紐づけてください（`cldd_issue_pr_rules.md` Section 1.4 参照）。
 
   - type: input
     id: scenario_id
@@ -33,7 +33,7 @@ body:
     id: severity
     attributes:
       label: 重要度 (Severity)
-      description: "`.agents/rules/cldd_issue_pr_rules.md` Section 2.4 の 4 段階基準に従って選択してください。"
+      description: "`cldd_issue_pr_rules.md` Section 2.4 の 4 段階基準に従って選択してください。"
       options:
         - "Critical（クラッシュ・データ破損・重大な性能破綻・状態破綻・セキュリティ問題）"
         - "High（重大な機能欠損・デッドロック・意図しない挙動・明確な原典要件違反）"
