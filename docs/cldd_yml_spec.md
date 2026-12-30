@@ -270,9 +270,9 @@ gates:
 - **既存分許容・悪化ブロック**: ベースライン JSON に記録された `(file, rule_id)` ごとの `count` および `total_violations` を上限とし、新規エントリまたは件数増加を終了コード `1` でブロックします。
 - **段階的縮小（無断水増し禁止）**: 既存違反が解消された場合のみベースラインを縮小します。上限の引き上げ・新規許容追加は人間の明示合意がない限り禁止です（`cldd_loop_rules.md` Section 2 準拠）。
 - **推奨 CLI オプション**:
-  - 通常実行（引数なし）: ベースライン比較で新規・増加違反のみ失敗させる（`gates.custom` から常時実行）。
+  - 通常実行（既定モード／必要に応じて `--baseline <path>` 指定）: ベースライン比較で新規・増加違反のみ失敗させる（`gates.custom` から常時実行）。
   - `--strict-all`: ベースラインを無視し、既存分を含む全違反が 0 件でなければ失敗させる（定期監査・完了判定向け）。
-  - `--update-baseline`: 現在の検出結果でベースライン JSON を再生成する（縮小時の利用を基本とし、悪化方向の更新は拒否または明示確認を必須とする）。
+  - `--update-baseline`: 現在の検出結果でベースライン JSON を再生成する（縮小時の利用を基本とし、悪化方向の更新は既定で拒否または人間の明示確認を必須とする）。
 
 #### 最小ベースライン JSON スキーマ例
 
@@ -300,7 +300,7 @@ gates:
       name: "Architecture Boundary Check (Ratchet)"
       command: ["python", "tools/check_architecture.py", "--baseline", "tools/architecture_baseline.json"]
       timeout_sec: 120
-      when_changed: ["src/**", "tools/architecture_baseline.json"]
+      when_changed: ["src/**", "tools/check_architecture.py", "tools/architecture_baseline.json"]
       skip_in_fast: false
       required: true
 ```
