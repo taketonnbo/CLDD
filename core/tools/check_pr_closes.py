@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 if sys.platform == "win32":
     try:
+        sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
@@ -38,19 +39,23 @@ if sys.platform == "win32":
 
 
 # Leading `Closes #<positive-int>` (CommonMark allows 0-3 leading spaces; exclude #0 and #123abc)
-CLOSES_LINE_RE = re.compile(r"^ {0,3}Closes\s+#([1-9]\d*)\b(.*)$", re.IGNORECASE)
+CLOSES_LINE_RE = re.compile(r"^ {0,3}Closes[ \t]+#([1-9]\d*)\b(.*)$", re.IGNORECASE)
 # Additional issue references on the same line (e.g. `Closes #123, #456`) trigger a warning
 EXTRA_ISSUE_REF_RE = re.compile(r"#([1-9]\d*)\b")
 # Alternative closing keywords (`Resolves` / `Fixes`) for unification warnings/hints
-ALT_KEYWORD_LINE_RE = re.compile(r"^ {0,3}(Resolves|Fixes)\s+#([1-9]\d*)\b", re.IGNORECASE)
+ALT_KEYWORD_LINE_RE = re.compile(r"^ {0,3}(Resolves|Fixes)[ \t]+#([1-9]\d*)\b", re.IGNORECASE)
 # Explicit exemption line (`No-Issue: <non-empty reason>`)
-NO_ISSUE_LINE_RE = re.compile(r"^ {0,3}No-Issue\s*:\s*(.*?)\s*$", re.IGNORECASE)
+NO_ISSUE_LINE_RE = re.compile(r"^ {0,3}No-Issue[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE)
 # Placeholder-only text (e.g. `<reason>`, `<理由>`, `＜理由＞`)
 PLACEHOLDER_ONLY_RE = re.compile(r"^(?:<[^>]*>|＜[^＞]*＞)$")
-# Meaningful character (ASCII alphanumeric or Japanese characters)
-MEANINGFUL_CHAR_RE = re.compile(r"[0-9A-Za-z\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF]")
+# Meaningful character (ASCII alphanumeric or Japanese characters including half-width katakana)
+MEANINGFUL_CHAR_RE = re.compile(
+    r"[0-9A-Za-z\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF\uFF66-\uFF9F]"
+)
 # CommonMark fenced code block open (0-3 leading spaces)
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+# CommonMark indented code block (4+ leading spaces or leading tab)
+INDENTED_CODE_RE = re.compile(r"^(?: {4}|\t)")
 
 
 def strip_markdown_non_prose(text: str) -> str:
@@ -86,6 +91,10 @@ def strip_markdown_non_prose(text: str) -> str:
                     output_lines.append("")
                     continue
 
+        if not in_comment and INDENTED_CODE_RE.match(line):
+            output_lines.append("")
+            continue
+
         result_parts: List[str] = []
         pos = 0
         line_len = len(line)
@@ -97,7 +106,28 @@ def strip_markdown_non_prose(text: str) -> str:
                 in_comment = False
                 pos = end_idx + 3
             else:
+                if line[pos] == "`":
+                    tick_end = pos
+                    while tick_end < line_len and line[tick_end] == "`":
+                        tick_end += 1
+                    tick_len = tick_end - pos
+                    close_match = re.search(
+                        rf"(?<!`)`{{{tick_len}}}(?!`)", line[tick_end:]
+                    )
+                    if close_match:
+                        span_end = tick_end + close_match.end()
+                        result_parts.append(line[pos:span_end])
+                        pos = span_end
+                        continue
+                    result_parts.append(line[pos:tick_end])
+                    pos = tick_end
+                    continue
                 start_idx = line.find("<!--", pos)
+                next_tick = line.find("`", pos)
+                if next_tick != -1 and (start_idx == -1 or next_tick < start_idx):
+                    result_parts.append(line[pos:next_tick])
+                    pos = next_tick
+                    continue
                 if start_idx == -1:
                     result_parts.append(line[pos:])
                     break
@@ -202,7 +232,7 @@ def validate_pr_body(body: Optional[str]) -> Dict[str, Any]:
             "errors": errors,
         }
 
-    if not text.strip():
+    if not text.lstrip("\ufeff").strip():
         errors.append(
             "PR 本文が空です。`Closes #<Issue番号>`（1 行 1 件）または "
             "免除理由 `No-Issue: <理由>` を記載してください。"
