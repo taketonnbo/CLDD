@@ -40,8 +40,8 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _wait_for_pid_file(path: Path, timeout_sec: float = 10.0) -> int | None:
     """Poll until a valid positive integer PID can be read from `path`."""
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
         if path.is_file():
             try:
                 raw = path.read_text(encoding="utf-8").strip()
@@ -51,8 +51,9 @@ def _wait_for_pid_file(path: Path, timeout_sec: float = 10.0) -> int | None:
                         return pid
             except (OSError, ValueError):
                 pass
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(0.025)
-    return None
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -62,25 +63,37 @@ def _is_pid_alive(pid: int) -> bool:
 
     if os.name == "nt":
         process_query_limited_information = 0x1000
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
         still_active = 259
         error_access_denied = 5
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
         kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
         kernel32.GetExitCodeProcess.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
 
-        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        handle = kernel32.OpenProcess(process_query_limited_information | synchronize, False, pid)
         if not handle:
-            return ctypes.get_last_error() == error_access_denied
+            # Retry without SYNCHRONIZE in case caller only has query rights.
+            handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == error_access_denied
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == still_active
+            finally:
+                kernel32.CloseHandle(handle)
         try:
-            exit_code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
-            return exit_code.value == still_active
+            # WaitForSingleObject avoids false positives when an exited process returned 259.
+            return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
         finally:
             kernel32.CloseHandle(handle)
 
@@ -121,11 +134,15 @@ def _terminate_pid_best_effort(pid: int) -> None:
     if not _is_pid_alive(pid):
         return
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
     else:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -574,7 +591,7 @@ gates:
             custom_yaml = f"""    - id: "hang-gate"
       name: "Hanging Gate"
       command: ["{py}", "{script_arg}"]
-      timeout_sec: 2
+      timeout_sec: 4
       required: true"""
 
             root = tmp_path / "repo"
@@ -582,6 +599,7 @@ gates:
             self._create_sample_repo(root, custom_yaml)
 
             grandchild_pid: int | None = None
+            grandchild_exited = False
             try:
                 t0 = time.monotonic()
                 buf = io.StringIO()
@@ -606,14 +624,15 @@ gates:
                     "Grandchild PID was not atomically written before timeout kill.",
                 )
                 assert grandchild_pid is not None
+                grandchild_exited = _wait_for_pid_exit(grandchild_pid, timeout_sec=3.0)
                 self.assertTrue(
-                    _wait_for_pid_exit(grandchild_pid, timeout_sec=3.0),
+                    grandchild_exited,
                     f"Grandchild process (PID={grandchild_pid}) survived timeout termination.",
                 )
             finally:
                 if grandchild_pid is None:
                     grandchild_pid = _wait_for_pid_file(pid_file, timeout_sec=0.1)
-                if grandchild_pid is not None and _is_pid_alive(grandchild_pid):
+                if grandchild_pid is not None and not grandchild_exited:
                     _terminate_pid_best_effort(grandchild_pid)
 
     def test_full_mode_blocks_direct_canon_edits_in_working_tree_and_commits(self) -> None:
