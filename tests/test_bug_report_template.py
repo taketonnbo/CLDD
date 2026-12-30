@@ -23,6 +23,12 @@ FORBIDDEN_PROJECT_SPECIFIC_TERMS = (
     "Windows 11",
     "NLog",
     "XAML",
+    "WPF",
+    "ViewModel",
+    "dotnet",
+    ".csproj",
+    "NAudio",
+    "TagLib",
     "BindingError",
     "phase:",
     "設計/原典/",
@@ -35,6 +41,10 @@ FORBIDDEN_PROJECT_SPECIFIC_TERMS = (
     "area:frontend",
     "area:ui-design",
 )
+
+BLOCK_SCALAR_RE = re.compile(r"^\s+[a-z_]+:\s*[|>][-+]?\s*$")
+FIELD_ID_RE = re.compile(r"^[a-z0-9_]+$")
+EXPECTED_SEVERITY_LEVELS = ("Critical", "High", "Medium", "Low")
 
 
 def _strip_outer_quotes(value: str) -> str:
@@ -88,11 +98,39 @@ def _parse_body_items(text: str) -> list[dict[str, str]]:
             current["label"] = _strip_outer_quotes(label_match.group(1))
             continue
 
-        if re.match(r"^\s+[a-z_]+:\s*\|\s*$", line):
+        if BLOCK_SCALAR_RE.match(line):
             in_block_scalar = True
             block_indent = indent
 
     return items
+
+
+def _extract_severity_options(text: str) -> list[str]:
+    """Extract `options:` entries under the `id: severity` dropdown field."""
+    lines = text.splitlines()
+    in_severity = False
+    in_options = False
+    options: list[str] = []
+    for line in lines:
+        if re.match(r"^  - type:\s*\S+\s*$", line):
+            if in_severity:
+                break
+            continue
+        if line.strip() == "id: severity":
+            in_severity = True
+            continue
+        if not in_severity:
+            continue
+        if line.strip() == "options:":
+            in_options = True
+            continue
+        if in_options:
+            opt_match = re.match(r"^        -\s*(.+?)\s*$", line)
+            if opt_match:
+                options.append(_strip_outer_quotes(opt_match.group(1)))
+            elif line.strip():
+                break
+    return options
 
 
 class TestBugReportTemplate(unittest.TestCase):
@@ -123,18 +161,19 @@ class TestBugReportTemplate(unittest.TestCase):
                 if indent > block_indent:
                     continue
                 in_block_scalar = False
-            if re.match(r"^\s+[a-z_]+:\s*\|\s*$", line):
+            if BLOCK_SCALAR_RE.match(line):
                 in_block_scalar = True
                 block_indent = indent
                 continue
             kv_match = re.match(r"^\s*(?:-\s+)?[a-z_]+:\s+(.+)$", line)
             if kv_match:
                 val = kv_match.group(1).strip()
-                if not (
-                    (val.startswith('"') and val.endswith('"'))
-                    or (val.startswith("'") and val.endswith("'"))
-                    or (val.startswith("[") and val.endswith("]"))
-                ):
+                is_quoted = (
+                    (val.startswith('"') and val.endswith('"') and '"' not in val[1:-1].replace('\\"', ""))
+                    or (val.startswith("'") and val.endswith("'") and "'" not in val[1:-1].replace("''", ""))
+                )
+                is_flow = val.startswith("[") and val.endswith("]")
+                if not (is_quoted or is_flow):
                     self.assertNotIn(
                         ": ",
                         val,
@@ -149,8 +188,48 @@ class TestBugReportTemplate(unittest.TestCase):
             parsed = yaml.safe_load(text)
             self.assertIsInstance(parsed, dict)
             self.assertEqual(parsed.get("labels"), ["bug"])
-            self.assertIsInstance(parsed.get("body"), list)
-            self.assertGreater(len(parsed["body"]), 0)
+            body = parsed.get("body")
+            self.assertIsInstance(body, list)
+            self.assertGreater(len(body), 0)
+            seen_ids: set[str] = set()
+            for idx, entry in enumerate(body):
+                self.assertIsInstance(entry, dict, f"body[{idx}] must be a mapping")
+                field_type = entry.get("type")
+                self.assertIn(field_type, VALID_FIELD_TYPES, f"body[{idx}] invalid type: {field_type}")
+                attrs = entry.get("attributes")
+                self.assertIsInstance(attrs, dict, f"body[{idx}] missing attributes mapping")
+                if field_type == "markdown":
+                    self.assertIsInstance(attrs.get("value"), str)
+                    continue
+                field_id = entry.get("id")
+                self.assertIsInstance(field_id, str)
+                self.assertRegex(field_id, FIELD_ID_RE, f"Invalid field id: {field_id!r}")
+                self.assertNotIn(field_id, seen_ids, f"Duplicate field id: {field_id!r}")
+                seen_ids.add(field_id)
+                self.assertIsInstance(attrs.get("label"), str)
+                self.assertTrue(attrs["label"].strip())
+                if field_type == "dropdown":
+                    opts = attrs.get("options")
+                    self.assertIsInstance(opts, list)
+                    self.assertGreater(len(opts), 0)
+                    if field_id == "severity":
+                        for level in EXPECTED_SEVERITY_LEVELS:
+                            self.assertTrue(
+                                any(isinstance(o, str) and o.startswith(level) for o in opts),
+                                f"severity options missing level {level}",
+                            )
+                elif field_type == "checkboxes":
+                    opts = attrs.get("options")
+                    self.assertIsInstance(opts, list)
+                    self.assertGreater(len(opts), 0)
+                    for opt in opts:
+                        self.assertIsInstance(opt, dict)
+                        self.assertIsInstance(opt.get("label"), str)
+                validations = entry.get("validations")
+                if validations is not None:
+                    self.assertIsInstance(validations, dict)
+                    if "required" in validations:
+                        self.assertIsInstance(validations["required"], bool)
 
     def test_field_types_are_valid_and_ids_are_unique(self) -> None:
         text = TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -199,11 +278,15 @@ class TestBugReportTemplate(unittest.TestCase):
         ):
             self.assertIn(expected_id, ids)
 
+        severity_options = _extract_severity_options(text)
+        self.assertEqual(len(severity_options), 4, f"Expected 4 severity options: {severity_options}")
+        for level in EXPECTED_SEVERITY_LEVELS:
+            self.assertTrue(
+                any(opt.startswith(level) for opt in severity_options),
+                f"severity options missing level {level}: {severity_options}",
+            )
+
         for keyword in (
-            "Critical",
-            "High",
-            "Medium",
-            "Low",
             "再現手順",
             "期待される動作",
             "実際の動作",
@@ -218,8 +301,8 @@ class TestBugReportTemplate(unittest.TestCase):
             self.assertIn(keyword, text)
 
     def test_no_project_or_stack_specific_hardcodes(self) -> None:
-        text = TEMPLATE_PATH.read_text(encoding="utf-8")
-        found = [term for term in FORBIDDEN_PROJECT_SPECIFIC_TERMS if term in text]
+        text_lower = TEMPLATE_PATH.read_text(encoding="utf-8").lower()
+        found = [term for term in FORBIDDEN_PROJECT_SPECIFIC_TERMS if term.lower() in text_lower]
         self.assertEqual(found, [], f"Project-specific hardcodes found: {found}")
 
 
