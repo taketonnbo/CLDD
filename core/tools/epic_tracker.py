@@ -72,8 +72,11 @@ NON_CHILD_SECTION_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 PAREN_NOTE_RE = re.compile(r"[（(][^（）()]*[）)]")
-NON_CHILD_REF_PREFIX_RE = re.compile(
-    r"(?:^|[\s/／,、・:：;；])(?:PR|pull\s*request|close[sd]?|fix(?:e[sd])?|resolve[sd]?|depends(?:\s+on)?|依存)\s*[:：]?\s*$",
+NON_CHILD_TOKEN_RE = re.compile(
+    r"(?P<slash>[/／])|"
+    r"(?P<closing>(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|depends(?:\s+on)?|依存先?)(?:\s*[:：])?(?=$|[\s#]))|"
+    r"(?P<pr>(?:PR|pull\s*request)(?:\s*[:：])?(?=$|[\s#]))|"
+    r"#(?P<num>\d+)\b",
     re.IGNORECASE,
 )
 PARALLEL_NOTE_RE = re.compile(r"(?:並[列行]|parallel)", re.IGNORECASE)
@@ -192,15 +195,28 @@ def _extract_leading_checklist_issue_number(rest: str) -> Optional[int]:
     if m_issue:
         return int(m_issue.group(1))
 
-    # Fallback: extract child issue ref inside parenthetical notes while skipping PR/depends refs
+    # Fallback: extract child issue ref inside parenthetical notes while skipping PR/depends/closing refs
     # e.g. "Phase 0: setup（#201 / PR #209 merged）" -> 201
+    #      "Task（依存: #204, #205）" -> None
+    #      "Task（PR #209, #210 待ち）" -> None
+    #      "Task（Fixes #204 / #205）" -> None
     for m_paren in PAREN_NOTE_RE.finditer(rest):
         seg = m_paren.group(0)[1:-1]
-        for m_num in ISSUE_NUM_RE.finditer(seg):
-            prefix = seg[: m_num.start()]
-            if NON_CHILD_REF_PREFIX_RE.search(prefix):
+        skip_rest = False
+        skip_until_slash = False
+        for tok in NON_CHILD_TOKEN_RE.finditer(seg):
+            if tok.group("closing"):
+                skip_rest = True
+                break
+            if tok.group("pr"):
+                skip_until_slash = True
                 continue
-            return int(m_num.group(1))
+            if tok.group("slash"):
+                skip_until_slash = False
+                continue
+            num_str = tok.group("num")
+            if num_str and not skip_rest and not skip_until_slash:
+                return int(num_str)
     return None
 
 
@@ -423,7 +439,10 @@ def parse_epic_body(
             rf"[*_`]*\[[\s*_`]*#?{num}[\s*_`]*\]\([^)]*\)[*_`]*", "", cleaned, count=1
         )
         if replaced == 0:
-            cleaned = re.sub(rf"(?:[*_`]+#?{num}[*_`]+|#?{num}\b)", "", cleaned, count=1)
+            cleaned = re.sub(rf"(?:[*_`]+#{num}[*_`]+|#{num}\b)", "", cleaned, count=1)
+        cleaned = re.sub(r"[（(]\s*[/／]\s*", "（", cleaned)
+        cleaned = re.sub(r"\s*[/／]\s*[）)]", "）", cleaned)
+        cleaned = re.sub(r"[（(]\s*[）)]", "", cleaned)
         cleaned = cleaned.strip(" -:：|()（）")
 
         if num in specs:
@@ -630,12 +649,13 @@ def fetch_epic_sub_issues(
     timeout: int,
     warnings: Optional[List[str]] = None,
     cwd: Optional[Path] = None,
+    repo_slug: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch child issues linked via GitHub Sub-issues REST API (paginated)."""
-    repo_slug = detect_repo_slug(repo, timeout, cwd=cwd)
-    if not repo_slug:
+    resolved_slug = repo_slug if repo_slug is not None else detect_repo_slug(repo, timeout, cwd=cwd)
+    if not resolved_slug:
         return []
-    owner, name = repo_slug.split("/", 1)
+    owner, name = resolved_slug.split("/", 1)
     rc, out, err = run_command(
         [
             "gh",
@@ -674,12 +694,16 @@ def fetch_epic_sub_issues(
                 raw_items.append(elem)
 
     sub_issues: List[Dict[str, Any]] = []
+    seen_nums: Set[int] = set()
     for item in raw_items:
         if not isinstance(item, dict):
             continue
         num = item.get("number")
-        if not isinstance(num, int) or num <= 0:
+        if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
             continue
+        if num in seen_nums:
+            continue
+        seen_nums.add(num)
         raw_labels = item.get("labels") or []
         labels: List[str] = []
         if isinstance(raw_labels, list):
@@ -1782,7 +1806,11 @@ def compute_next_actions(
             "summary": f"#{c['number']} の進行中実装を再開・完了させる（{c['status_reason']}）",
         })
 
-    if pending_items and available_slots > 0 and not integration_branch_missing:
+    merged_int_branch_closed = (
+        use_integration_flow and int_pr_state == "MERGED" and not int_exists_remote
+    )
+
+    if pending_items and available_slots > 0 and not integration_branch_missing and not merged_int_branch_closed:
         sorted_pending = sorted(
             pending_items,
             key=lambda c: (c.get("parallel_group", c.get("order", 0)), c.get("order", 0), c["number"]),
@@ -1959,6 +1987,20 @@ def compute_next_actions(
                     f"{norm_default} 向け統合 PR を作成してください。"
                 ),
             })
+    elif merged_int_branch_closed:
+        int_pr_num = integration_pr["number"] if integration_pr else None
+        open_nums = ", ".join(f"#{c['number']}" for c in children if c["status"] != "merged")
+        actions.append({
+            "priority": 1,
+            "action": "complete_epic",
+            "issues": [c["number"] for c in children if c["status"] != "merged"],
+            "pr_number": int_pr_num,
+            "command_hint": "",
+            "summary": (
+                f"統合 PR #{int_pr_num} ({int_branch_name or 'epic'} -> {norm_default}) はすでにマージ済みですが、"
+                f"未クローズの子 Issue ({open_nums}) が残っています。完了状況を確認しクローズ・後始末を行ってください。"
+            ),
+        })
     elif not actions:
         actions.append({
             "priority": 9,
@@ -2181,7 +2223,10 @@ def build_state(
 
     epic_data = fetch_epic_issue(epic_number, repo, timeout, cwd=repo_root)
     specs, warnings = parse_epic_body(epic_data.get("body") or "", epic_number=epic_number)
-    sub_issues = fetch_epic_sub_issues(epic_number, repo, timeout, warnings=warnings, cwd=repo_root)
+    repo_slug = detect_repo_slug(repo, timeout, cwd=repo_root)
+    sub_issues = fetch_epic_sub_issues(
+        epic_number, repo, timeout, warnings=warnings, cwd=repo_root, repo_slug=repo_slug
+    )
     if sub_issues:
         specs = merge_sub_issues_into_specs(specs, sub_issues, epic_number=epic_number)
     sub_issue_live_map = {int(s["number"]): s for s in sub_issues if isinstance(s.get("number"), int)}
