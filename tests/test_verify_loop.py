@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,9 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "core" / "tools"))
@@ -31,6 +36,118 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         encoding="utf-8",
         check=True,
     )
+
+
+def _wait_for_pid_file(path: Path, timeout_sec: float = 10.0) -> int | None:
+    """Poll until a valid positive integer PID can be read from `path`."""
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        if path.is_file():
+            try:
+                raw = path.read_text(encoding="utf-8").strip()
+                if raw:
+                    pid = int(raw)
+                    if pid > 0:
+                        return pid
+            except (OSError, ValueError):
+                pass
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.025)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Cross-platform check for whether a process with `pid` is still running."""
+    if pid <= 0:
+        return False
+
+    if os.name == "nt":
+        process_query_limited_information = 0x1000
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+        still_active = 259
+        error_access_denied = 5
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(process_query_limited_information | synchronize, False, pid)
+        if not handle:
+            # Retry without SYNCHRONIZE in case caller only has query rights.
+            handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == error_access_denied
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return exit_code.value == still_active
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            # WaitForSingleObject avoids false positives when an exited process returned 259.
+            return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+    # On Linux, treat zombie processes ('Z') as exited.
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except OSError:
+            pass
+    return True
+
+
+def _wait_for_pid_exit(pid: int, timeout_sec: float = 3.0) -> bool:
+    """Wait briefly for OS process table cleanup and return True once `pid` exits."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _is_pid_alive(pid)
+
+
+def _terminate_pid_best_effort(pid: int) -> None:
+    """Forcefully clean up a lingering test process if assertions fail."""
+    if not _is_pid_alive(pid):
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 class TestVerifyLoop(unittest.TestCase):
@@ -452,39 +569,71 @@ gates:
 
     def test_timeout_kills_process_tree(self) -> None:
         py = sys.executable.replace("\\", "/")
-        # Spawn a child process that also sleeps, and verify timeout kills the whole tree promptly
-        sleep_code = (
-            "import subprocess, sys, time; "
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-            "time.sleep(60)"
-        )
-        custom_yaml = f"""    - id: "hang-gate"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pid_file = tmp_path / "grandchild.pid"
+            tmp_pid_file = tmp_path / "grandchild.pid.tmp"
+            gate_script = tmp_path / "hang_gate.py"
+            gate_script.write_text(
+                "import os, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"tmp_pid = {str(tmp_pid_file)!r}\n"
+                f"pid_path = {str(pid_file)!r}\n"
+                "with open(tmp_pid, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(child.pid))\n"
+                "    f.flush()\n"
+                "    os.fsync(f.fileno())\n"
+                "os.replace(tmp_pid, pid_path)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            script_arg = str(gate_script).replace("\\", "/")
+            custom_yaml = f"""    - id: "hang-gate"
       name: "Hanging Gate"
-      command: ["{py}", "-c", "{sleep_code}"]
-      timeout_sec: 1
+      command: ["{py}", "{script_arg}"]
+      timeout_sec: 4
       required: true"""
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
+            root = tmp_path / "repo"
             root.mkdir()
             self._create_sample_repo(root, custom_yaml)
 
-            t0 = time.monotonic()
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = vl.main([
-                    "--repo-root", str(root),
-                    "--only-gate", "hang-gate",
-                    "--no-lock",
-                    "--json",
-                ])
-            elapsed = time.monotonic() - t0
-            self.assertEqual(rc, 1)
-            self.assertLess(elapsed, 15.0)
-            rep = json.loads(buf.getvalue())
-            by_id = {g["id"]: g for g in rep["gates"]}
-            self.assertEqual(by_id["hang-gate"]["status"], "FAILED")
-            self.assertTrue(by_id["hang-gate"]["timed_out"])
+            grandchild_pid: int | None = None
+            grandchild_exited = False
+            try:
+                t0 = time.monotonic()
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = vl.main([
+                        "--repo-root", str(root),
+                        "--only-gate", "hang-gate",
+                        "--no-lock",
+                        "--json",
+                    ])
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rc, 1)
+                self.assertLess(elapsed, 15.0)
+                rep = json.loads(buf.getvalue())
+                by_id = {g["id"]: g for g in rep["gates"]}
+                self.assertEqual(by_id["hang-gate"]["status"], "FAILED")
+                self.assertTrue(by_id["hang-gate"]["timed_out"])
+
+                grandchild_pid = _wait_for_pid_file(pid_file, timeout_sec=2.0)
+                self.assertIsNotNone(
+                    grandchild_pid,
+                    "Grandchild PID was not atomically written before timeout kill.",
+                )
+                assert grandchild_pid is not None
+                grandchild_exited = _wait_for_pid_exit(grandchild_pid, timeout_sec=3.0)
+                self.assertTrue(
+                    grandchild_exited,
+                    f"Grandchild process (PID={grandchild_pid}) survived timeout termination.",
+                )
+            finally:
+                if grandchild_pid is None:
+                    grandchild_pid = _wait_for_pid_file(pid_file, timeout_sec=0.1)
+                if grandchild_pid is not None and not grandchild_exited:
+                    _terminate_pid_best_effort(grandchild_pid)
 
     def test_full_mode_blocks_direct_canon_edits_in_working_tree_and_commits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
