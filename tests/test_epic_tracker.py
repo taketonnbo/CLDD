@@ -11,6 +11,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from unittest import mock
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "core" / "tools"))
 
@@ -235,6 +237,129 @@ github:
             primary = out["next"]["primary_action"]
             self.assertEqual(primary["action"], "merge_integration_pr")
             self.assertIn("--squash", primary["command_hint"])
+
+    def test_parse_checklist_parenthetical_issue_number_excludes_pr_and_depends(self) -> None:
+        body = """## 子 Issue
+- [x] Phase 0: 基盤構築（#201 / PR #209 マージ済み）
+- [x] Phase 1: API 実装（PR #210 / #202 完了）
+- [ ] Phase 2: 単体テスト (#203)
+- [ ] PR #211 をレビューする
+- [ ] 調査タスク（依存: #204）
+"""
+        specs, _ = et.parse_epic_body(body, epic_number=200)
+        self.assertEqual([s.number for s in specs], [201, 202, 203])
+
+    def test_parse_table_with_group_column_preserves_parallel_groups_without_depends_col(self) -> None:
+        body = """## サブ Issue 一覧
+
+| グループ | Issue | 内容 |
+| :--- | :--- | :--- |
+| G0（前提） | #222 | 共通型定義 |
+| G1（並列可） | #223 | コア A |
+| G1（並列可） | #224 | コア B |
+| G2（統合） | #225 | 結合テスト |
+"""
+        specs, warnings = et.parse_epic_body(body, epic_number=221)
+        self.assertEqual(warnings, [])
+        by_num = {s.number: s for s in specs}
+        self.assertEqual(by_num[222].parallel_group, 0)
+        self.assertEqual(by_num[222].depends_on, [])
+        self.assertEqual(by_num[223].parallel_group, 1)
+        self.assertEqual(by_num[223].depends_on, [222])
+        self.assertEqual(by_num[224].parallel_group, 1)
+        self.assertEqual(by_num[224].depends_on, [222])
+        self.assertEqual(by_num[225].parallel_group, 2)
+        self.assertEqual(by_num[225].depends_on, [223, 224])
+
+    def test_parse_table_group_column_overrides_sequential_order_column(self) -> None:
+        body = """| 順序 | グループ | Issue | スコープ |
+| :--- | :--- | :--- | :--- |
+| 1 | G0 | #10 | base |
+| 2 | G1 | #11 | part A |
+| 3 | G1 | #12 | part B |
+| 4 | G2 | #13 | finish |
+"""
+        specs, warnings = et.parse_epic_body(body, epic_number=1)
+        self.assertEqual(warnings, [])
+        by_num = {s.number: s for s in specs}
+        self.assertEqual(by_num[11].depends_on, [10])
+        self.assertEqual(by_num[12].depends_on, [10])
+        self.assertEqual(by_num[13].depends_on, [11, 12])
+
+    def test_fetch_and_merge_sub_issues_handles_pagination_duplicates_and_body_priority(self) -> None:
+        paginated_json = json.dumps([
+            [
+                {"number": 201, "title": "API title 201", "state": "closed", "html_url": "https://example/201", "labels": [{"name": "enhancement"}]},
+                {"number": 202, "title": "API title 202", "state": "open", "html_url": "https://example/202", "labels": []},
+            ],
+            [
+                {"number": 203, "title": "API title 203", "state": "closed", "html_url": "https://example/203", "labels": []},
+            ],
+        ])
+        with (
+            mock.patch.object(et, "detect_repo_slug", return_value="octo/demo"),
+            mock.patch.object(et, "run_command", return_value=(0, paginated_json, "")),
+        ):
+            warnings: list[str] = []
+            subs = et.fetch_epic_sub_issues(200, None, 30, warnings=warnings)
+        self.assertEqual(warnings, [])
+        self.assertEqual([s["number"] for s in subs], [201, 202, 203])
+        self.assertEqual(subs[0]["state"], "CLOSED")
+        self.assertEqual(subs[0]["labels"], ["enhancement"])
+
+        # #201 already in body specs with custom order/deps -> body metadata preserved
+        body_specs = [
+            et.ChildIssueSpec(number=201, order=1, scope="body scope", depends_on=[], parallel_group=1),
+        ]
+        merged = et.merge_sub_issues_into_specs(body_specs, subs, epic_number=200)
+        self.assertEqual([s.number for s in merged], [201, 202, 203])
+        self.assertEqual(merged[0].scope, "body scope")
+        self.assertEqual(merged[0].order, 1)
+        self.assertTrue(merged[1].explicit_no_depends)
+        self.assertTrue(merged[2].explicit_no_depends)
+        # Newly appended sub-issues share one parallel group (no bogus serial deps)
+        self.assertEqual(merged[1].parallel_group, merged[2].parallel_group)
+
+    def test_merged_integration_pr_never_suggests_create_integration_branch(self) -> None:
+        children = [
+            {
+                "number": 201,
+                "order": 1,
+                "parallel_group": 1,
+                "title": "Still open child",
+                "status": "pending",
+                "status_reason": "ready",
+                "blocked_reason": "",
+                "depends_on": [],
+                "unmet_depends": [],
+                "pr": None,
+                "worktree": None,
+            }
+        ]
+        int_branch = {
+            "name": "epic/200-done",
+            "default_branch": "main",
+            "exists_local": False,
+            "exists_remote": False,
+            "ahead_of_base": None,
+            "behind_base": None,
+        }
+        int_pr = {
+            "number": 250,
+            "state": "MERGED",
+            "head_branch": "epic/200-done",
+            "base_branch": "main",
+        }
+        nxt = et.compute_next_actions(
+            children,
+            epic_number=200,
+            max_parallel=2,
+            integration_branch=int_branch,
+            integration_pr=int_pr,
+            default_branch="main",
+        )
+        action_names = [a["action"] for a in nxt["recommended_actions"]]
+        self.assertNotIn("create_integration_branch", action_names)
 
 
 if __name__ == "__main__":
