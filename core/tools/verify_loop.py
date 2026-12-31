@@ -1070,7 +1070,7 @@ def _run_custom_gate(
     merged_env: Optional[Dict[str, str]] = None
     if gate_env:
         merged_env = os.environ.copy()
-        merged_env.update({str(k): str(v) for k, v in gate_env.items()})
+        merged_env.update(gate_env)
     exec_res = run_process_with_timeout(
         effective_cmd, cwd=work_dir, timeout_sec=timeout_sec, env=merged_env
     )

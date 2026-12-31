@@ -367,14 +367,8 @@ def _parse_scalar(raw: str) -> Any:
     return val
 
 
-def _parse_key(raw: str) -> str:
-    val = raw.strip()
-    if (val.startswith('"') and val.endswith('"')) or (
-        val.startswith("'") and val.endswith("'")
-    ):
-        parsed = _parse_scalar(val)
-        return str(parsed)
-    return val
+def _parse_key(raw: str) -> Any:
+    return _parse_scalar(raw)
 
 
 def parse_yaml_fallback(text: str) -> Any:
@@ -604,9 +598,9 @@ def get_default_config(
 
 
 def _check_unknown_keys(
-    section_name: str, data: dict[str, Any], allowed: set[str], errors: list[str]
+    section_name: str, data: dict[Any, Any], allowed: set[str], errors: list[str]
 ) -> None:
-    unknown = sorted(set(data.keys()) - allowed)
+    unknown = sorted(str(k) for k in (set(data.keys()) - allowed))
     if unknown:
         errors.append(
             f"Unknown key(s) in '{section_name}': {', '.join(unknown)}. "
