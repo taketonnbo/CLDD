@@ -1066,7 +1066,14 @@ def _run_custom_gate(
             "details": [str(exc)],
             "report": None,
         }
-    exec_res = run_process_with_timeout(effective_cmd, cwd=work_dir, timeout_sec=timeout_sec)
+    gate_env = gate_cfg.get("env") or {}
+    merged_env: Optional[Dict[str, str]] = None
+    if gate_env:
+        merged_env = os.environ.copy()
+        merged_env.update({str(k): str(v) for k, v in gate_env.items()})
+    exec_res = run_process_with_timeout(
+        effective_cmd, cwd=work_dir, timeout_sec=timeout_sec, env=merged_env
+    )
 
     if exec_res["start_failed"]:
         status = "FAILED" if required else "WARN"

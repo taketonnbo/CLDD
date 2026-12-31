@@ -116,6 +116,7 @@ ALLOWED_CUSTOM_GATE_KEYS = {
     "name",
     "command",
     "working_dir",
+    "env",
     "timeout_sec",
     "filter_arg",
     "when_changed",
@@ -946,6 +947,37 @@ def validate_and_resolve_config(
                             if val_wd is not None:
                                 working_dir = val_wd
 
+                        env_map: dict[str, str] = {}
+                        if "env" in item and item["env"] is not None:
+                            raw_env = item["env"]
+                            if not isinstance(raw_env, dict):
+                                errors.append(
+                                    f"'{prefix}.env' must be a mapping of string keys to string values, got {type(raw_env).__name__}."
+                                )
+                            else:
+                                for env_k, env_v in raw_env.items():
+                                    if (
+                                        not isinstance(env_k, str)
+                                        or not env_k.strip()
+                                        or "=" in env_k
+                                        or "\x00" in env_k
+                                    ):
+                                        errors.append(
+                                            f"'{prefix}.env' key must be a non-empty string without '=' or NUL, got {env_k!r}."
+                                        )
+                                        continue
+                                    if not isinstance(env_v, str):
+                                        errors.append(
+                                            f"'{prefix}.env.{env_k}' must be a string, got {type(env_v).__name__}."
+                                        )
+                                        continue
+                                    if "\x00" in env_v:
+                                        errors.append(
+                                            f"'{prefix}.env.{env_k}' must not contain NUL characters."
+                                        )
+                                        continue
+                                    env_map[env_k] = env_v
+
                         timeout_sec = 300
                         if "timeout_sec" in item and item["timeout_sec"] is not None:
                             val_t = _require_int(
@@ -1000,6 +1032,7 @@ def validate_and_resolve_config(
                                     "name": name,
                                     "command": cmd_valid,
                                     "working_dir": working_dir,
+                                    "env": env_map,
                                     "timeout_sec": timeout_sec,
                                     "filter_arg": filter_arg,
                                     "when_changed": when_changed,
