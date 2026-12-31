@@ -178,7 +178,7 @@ Epic の `<default_branch>` マージ直後に、実コード・異本（As-Is�
        1. 人間の明示承認を経て `spec.canon_dir` へ昇格（または却下）されたことを確認する（未承認段階で `check_canon_guard.py --allow-canon-edit` を自己判断使用しないこと）
        2. `spec.canon_draft_dir` 配下の対象一時ドラフト／RFC ファイルが削除されていることを確認する
        3. 新規確定要件 ID（`CN-<AREA>-NNN` / `CN-<AREA>-INV-NNN`）がある場合は対応する異本仕様書へアンカーを反映し、`python .cldd/tools/check_spec_sync.py --validate` および `python .cldd/tools/check_canon_guard.py --validate` を実行する
-       4. 昇格元の RFC 検討用子 Issue が存在する場合は、クローズおよび親 Epic の進捗更新を確認してから `--clear-blocked`（Epic 単位では `epic_tracker.py --unblock`）／再校合へ進む
+       4. 昇格元の RFC 検討用子 Issue が存在する場合は、クローズおよび親 Epic の進捗更新を確認してから `--clear-blocked <REQ_ID>`（Epic トラッカー側の子 Issue 解除は `epic_tracker.py --epic <Epic番号> --unblock <子Issue番号>`）／再校合へ進む
    - **未カバー要件（`unplanned` / `planned` / `in_progress` / `implemented`）が残存している場合**:
      - **Phase 1 へ戻り**、次のマイルストーン／Epic の起票と実行を継続します。
    - **全原典要件が `verified` に到達した場合**:
