@@ -318,6 +318,9 @@ gates:
     - id: "with-env-empty"
       command: "python -V"
       env: {}
+    - id: "with-env-null"
+      command: "python -V"
+      env: null
     - id: "without-env"
       command: "python -V"
 """,
@@ -334,7 +337,29 @@ gates:
                 {"FOO": "bar", "EMPTY": ""},
             )
             self.assertEqual(by_id["with-env-empty"]["env"], {})
+            self.assertEqual(by_id["with-env-null"]["env"], {})
             self.assertEqual(by_id["without-env"]["env"], {})
+
+        # Non-string YAML keys via actual YAML loading must fail consistently in both PyYAML and stdlib paths
+        for yaml_env_line in ("123: \"v\"", "true: \"v\"", "null: \"v\"", "1.5: \"v\""):
+            with self.subTest(yaml_env_line=yaml_env_line), tempfile.TemporaryDirectory() as tmp:
+                cfg_file = Path(tmp) / "cldd.yml"
+                cfg_file.write_text(
+                    f"""schema_version: 1
+gates:
+  custom:
+    - id: "bad-yaml-key"
+      command: "echo ok"
+      env:
+        {yaml_env_line}
+""",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ClddConfigError):
+                    load_cldd_config(tmp)
+                parsed_fb = parse_yaml_fallback(cfg_file.read_text(encoding="utf-8"))
+                with self.assertRaises(ClddConfigError):
+                    validate_and_resolve_config(parsed_fb)
 
         # Invalid env types / keys / values must raise ClddConfigError
         invalid_envs = (
@@ -342,6 +367,7 @@ gates:
             {"": "val"},
             {"   ": "val"},
             {"A=B": "val"},
+            {"A\x00B": "val"},
             {123: "val"},
             {"PORT": 8080},
             {"FLAG": True},
