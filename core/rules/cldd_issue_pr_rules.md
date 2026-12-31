@@ -105,9 +105,12 @@ Issue 作成時は、**`cldd.yml` の `github.labels` 定義** および **`gh l
 
 ### 2.2 Pull Request 本文の必須項目
 
-1. **関連 Issue の紐付け**:
-   - 本文の先頭に `Closes #<Issue番号>` を記載します。
-   - ※ Epic 子 Issue PR を統合ブランチへマージする際、GitHub の自動クローズはデフォルトブランチ向けマージ時にのみ発火する点に留意しつつ、追跡性のため `Closes #<子Issue番号>` を明記します。Epic 統合 PR（`epic/<Epic番号>-*` → `<default_branch>`）には全子 Issue/PR サマリと対象 Epic 参照を記載します。
+1. **関連 Issue の紐付け（`check_pr_closes.py` 機械検証対象）**:
+   - 本文の先頭に **1 行 1 件** で `Closes #<Issue番号>` を記載します（`Resolves` / `Fixes` の代替キーワードは避け、`Closes` へ統一してください）。
+   - コードブロック・HTML コメント・インデントコード内の `Closes #<Issue番号>` は無効扱いとなります。
+   - Issue をクローズしない例外 PR（緊急復旧・運用調整等）に限り、`No-Issue: <具体的な理由>` を記載して明示免除できます（空欄や `<理由>` 等のプレースホルダーは不可）。
+   - PR 作成前に `python .cldd/tools/check_pr_closes.py --file <UTF-8一時ファイル>` で事前検証できます（GitHub Actions 連携時は `--env PR_BODY` を使用）。
+   - ※ Epic 子 Issue PR を統合ブランチへマージする際、GitHub の自動クローズはデフォルトブランチ向けマージ時にのみ発火する点に留意しつつ、追跡性のため `Closes #<子Issue番号>` を明記します。Epic 統合 PR（`epic/<Epic番号>-*` → `<default_branch>`）でも `check_pr_closes.py` の対象となるため、全子 Issue/PR サマリと併せて `Closes #<Epic番号>` または `No-Issue: <理由>` を記載してください。
 2. **概要 (Overview)**: この PR で何を行ったかの全体像。
 3. **対応内容 (Changes Made)**: 実際に変更・追加した内容の箇条書き。
 4. **確認事項 (Checklist)／検証結果**:

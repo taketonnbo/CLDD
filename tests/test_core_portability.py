@@ -284,7 +284,7 @@ class TestCorePortability(unittest.TestCase):
                 )
                 self.assertEqual(report.warnings, [])
 
-                # Check all 6 rules and 16 skills were installed and recorded in manifest
+                # Check all 6 rules, 16 skills, and 10 core tools were installed and recorded in manifest
                 manifest = json.loads((target / ".cldd" / "manifest.json").read_text(encoding="utf-8"))
                 managed = manifest["managed_files"]
                 for rule in EXPECTED_RULES:
@@ -295,6 +295,11 @@ class TestCorePortability(unittest.TestCase):
                     rel = f".agents/skills/{skill}/SKILL.md"
                     self.assertTrue((target / rel).is_file(), f"Missing installed skill: {rel}")
                     self.assertIn(rel, managed)
+                for tool_rel in (
+                    ".cldd/tools/check_pr_closes.py",
+                ):
+                    self.assertTrue((target / tool_rel).is_file(), f"Missing installed tool: {tool_rel}")
+                    self.assertIn(tool_rel, managed)
 
                 # Validate relative links inside installed .agents/rules, .agents/skills, AGENTS.md, and specs
                 spec_dir = target / ("設計" if lang == "ja" else "docs/specs")
