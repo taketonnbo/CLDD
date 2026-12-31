@@ -150,6 +150,7 @@ github:
 | `name` | `str` | 任意 | `id` と同値 | レポート表示名。 |
 | `command` | `str \| list[str]` | 必須 | — | 実行コマンド（文字列または引数配列）。 |
 | `working_dir` | `str` | 任意 | `"."` | リポジトリルート基準の作業ディレクトリ。 |
+| `env` | `dict[str, str]` | 任意 | `{}` | 該当カスタムゲートの子プロセスのみに適用する環境変数マップ（親環境・他ゲートへは漏れない）。キーは非空文字列（`=`・NUL 不可）、値は文字列（`""` 可）。 |
 | `timeout_sec` | `int` (1〜86400) | 任意 | `300` | タイムアウト秒数（超過時はプロセスツリーごと終了）。 |
 | `filter_arg` | `str` | 任意 | `""` | `--filter <EXPR>` 指定時にコマンドへ付与するテンプレート（`{filter}` プレースホルダ対応）。 |
 | `when_changed` | `list[str]` | 任意 | `[]` | 変更ファイル glob 条件。空配列は常時実行。 |
@@ -213,6 +214,9 @@ gates:
     - id: "pytest"
       name: "Pytest Suite"
       command: "python -m pytest"
+      env:
+        PYTHONUTF8: "1"
+        APP_ENV: "test"
       timeout_sec: 300
       filter_arg: "-k {filter}"
       skip_in_fast: false
