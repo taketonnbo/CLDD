@@ -285,6 +285,51 @@ gates:
             self.assertFalse(ev["unauthorized_canon_edit"])
             self.assertTrue(ev["passed"])
 
+    def test_custom_gate_env_isolated_to_gate_subprocess(self) -> None:
+        py = sys.executable.replace("\\", "/")
+        check_with_env = (
+            "import os, sys; "
+            "assert os.environ.get('CLDD_TEST_GATE_VAR') == 'gate-one', repr(os.environ.get('CLDD_TEST_GATE_VAR')); "
+            "assert os.environ.get('CLDD_TEST_EMPTY_VAR') == '', repr(os.environ.get('CLDD_TEST_EMPTY_VAR')); "
+            "print('env-ok')"
+        )
+        check_without_env = (
+            "import os, sys; "
+            "assert 'CLDD_TEST_GATE_VAR' not in os.environ, 'leaked env'; "
+            "assert 'CLDD_TEST_EMPTY_VAR' not in os.environ, 'leaked empty env'; "
+            "print('clean-ok')"
+        )
+        custom_yaml = f"""    - id: "gate-with-env"
+      name: "Gate With Env"
+      command: ["{py}", "-c", "{check_with_env}"]
+      env:
+        CLDD_TEST_GATE_VAR: "gate-one"
+        CLDD_TEST_EMPTY_VAR: ""
+      required: true
+    - id: "gate-without-env"
+      name: "Gate Without Env"
+      command: ["{py}", "-c", "{check_without_env}"]
+      required: true"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self._create_sample_repo(root, custom_yaml)
+
+            os.environ.pop("CLDD_TEST_GATE_VAR", None)
+            os.environ.pop("CLDD_TEST_EMPTY_VAR", None)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = vl.main(["--repo-root", str(root), "--full", "--no-lock", "--json"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(buf.getvalue())
+            self.assertTrue(rep["overall_passed"])
+            by_id = {g["id"]: g for g in rep["gates"]}
+            self.assertEqual(by_id["gate-with-env"]["status"], "PASSED")
+            self.assertEqual(by_id["gate-without-env"]["status"], "PASSED")
+            self.assertNotIn("CLDD_TEST_GATE_VAR", os.environ)
+            self.assertNotIn("CLDD_TEST_EMPTY_VAR", os.environ)
+
     def test_required_custom_gate_failure_returns_exit_1(self) -> None:
         py = sys.executable.replace("\\", "/")
         custom_yaml = f"""    - id: "fail-gate"

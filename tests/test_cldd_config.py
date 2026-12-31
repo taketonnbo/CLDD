@@ -222,6 +222,7 @@ github:
             )
             self.assertEqual(len(cfg["gates"]["custom"]), 1)
             self.assertEqual(cfg["gates"]["custom"][0]["id"], "go-test")
+            self.assertEqual(cfg["gates"]["custom"][0]["env"], {})
             self.assertEqual(cfg["github"]["merge_strategy"], "squash")
             self.assertEqual(
                 cfg["github"]["labels"]["areas"], ["area:api", "area:cli"]
@@ -296,6 +297,67 @@ github:
             )
         self.assertIn("Duplicate custom gate id", str(ctx.exception))
         self.assertIn("command", str(ctx.exception))
+
+    def test_custom_gate_env_valid_and_invalid(self) -> None:
+        # Block mapping and flow mapping, empty dict, empty string value, omitted default
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "cldd.yml"
+            cfg_file.write_text(
+                """schema_version: 1
+gates:
+  custom:
+    - id: "with-env-block"
+      command: "python -V"
+      env:
+        PYTHONUTF8: "1"
+        MODE: "headless"
+        CLEAR_VAR: ""
+    - id: "with-env-flow"
+      command: "python -V"
+      env: { FOO: "bar", EMPTY: "" }
+    - id: "with-env-empty"
+      command: "python -V"
+      env: {}
+    - id: "without-env"
+      command: "python -V"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_cldd_config(tmp)
+            by_id = {g["id"]: g for g in cfg["gates"]["custom"]}
+            self.assertEqual(
+                by_id["with-env-block"]["env"],
+                {"PYTHONUTF8": "1", "MODE": "headless", "CLEAR_VAR": ""},
+            )
+            self.assertEqual(
+                by_id["with-env-flow"]["env"],
+                {"FOO": "bar", "EMPTY": ""},
+            )
+            self.assertEqual(by_id["with-env-empty"]["env"], {})
+            self.assertEqual(by_id["without-env"]["env"], {})
+
+        # Invalid env types / keys / values must raise ClddConfigError
+        invalid_envs = (
+            ["FOO=bar"],
+            {"": "val"},
+            {"   ": "val"},
+            {"A=B": "val"},
+            {123: "val"},
+            {"PORT": 8080},
+            {"FLAG": True},
+            {"EMPTY_NONE": None},
+            {"LIST_VAL": ["a"]},
+            {"NUL_VAL": "a\x00b"},
+        )
+        for bad_env in invalid_envs:
+            with self.subTest(bad_env=bad_env):
+                with self.assertRaises(ClddConfigError):
+                    validate_and_resolve_config(
+                        {
+                            "schema_version": 1,
+                            "gates": {"custom": [{"id": "g1", "command": "echo ok", "env": bad_env}]},
+                        }
+                    )
 
     def test_explicit_missing_config_path_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
